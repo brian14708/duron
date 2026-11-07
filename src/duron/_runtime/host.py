@@ -20,12 +20,20 @@ from duron._api.scheduler import Scheduler
 from duron._api.workflow import Workflow
 from duron._execution.errors import encode_error
 from duron._execution.posting import event_id
-from duron._history.encoding import encode_entry, random_id
+from duron._history.encoding import decode_record, encode_entry, random_id
 from duron._runtime.claims import acquire_claim
-from duron._runtime.history import entries, outcome_state, read_header, read_outcome
+from duron._runtime.history import (
+    decode_header,
+    entries,
+    first_outcome,
+    outcome_state,
+    read_header,
+    read_outcome,
+)
 from duron._runtime.machine import RunMachine
 from duron._runtime.run import OutputReader as _OutputReader
 from duron._runtime.run import RunHandle as _Run
+from duron._runtime.run import scheduling_error
 from duron._tasks import finish_task
 from duron.errors import (
     ContractMismatchError,
@@ -69,7 +77,12 @@ class _ActiveRun:
 
 
 class SQLiteScheduler(Scheduler):
-    """A single-process scheduler with exclusive ownership of its SQLite file."""
+    """A single-process scheduler with exclusive ownership of its SQLite file.
+
+    Context exit drains active effects for up to 30 seconds, then stops remaining
+    execution and waits for cleanup. Call ``shutdown(timeout=...)`` explicitly
+    before leaving the context to use a different grace period.
+    """
 
     def __init__(
         self,
@@ -96,10 +109,14 @@ class SQLiteScheduler(Scheduler):
             self._registry[key] = workflow
         self._namespace = namespace
         self._idle_timeout = idle_timeout
+        self._shutdown_task: asyncio.Task[tuple[str, ...]] | None = None
+        self._draining = asyncio.Event()
+        self._submission_lock = asyncio.Lock()
         self._dispatcher: asyncio.Task[None] | None = None
         self._active: dict[str, _ActiveRun] = {}
         self._work_changed = asyncio.Event()
         self._running = False
+        self._accepting = False
 
     @property
     def _store(self) -> SQLiteStore:
@@ -114,13 +131,17 @@ class SQLiteScheduler(Scheduler):
             msg = "scheduler context is already active"
             raise RuntimeError(msg)
         self._registry = {flow.name: flow for flow in self._workflows}
+        self._shutdown_task = None
+        self._draining = asyncio.Event()
         self._storage = SQLiteStore(self._path, namespace=self._namespace)
         try:
             await self._job_wake()
             self._running = True
+            self._accepting = True
             self._dispatcher = self._start_dispatcher()
         except BaseException:
             self._running = False
+            self._accepting = False
             try:
                 await self._store.close()
             finally:
@@ -135,7 +156,7 @@ class SQLiteScheduler(Scheduler):
 
     def _dispatcher_done(self, task: asyncio.Task[None]) -> None:
         error = None if task.cancelled() else task.exception()
-        if self._running:
+        if self._accepting:
             logging.getLogger(__name__).error(
                 "scheduler dispatcher stopped; replacing it", exc_info=error
             )
@@ -158,28 +179,68 @@ class SQLiteScheduler(Scheduler):
         _value: BaseException | None,
         _traceback: TracebackType | None,
     ) -> None:
-        self._running = False
-        cleanup = asyncio.create_task(self._close())
+        await self.shutdown()
+
+    @override
+    async def shutdown(self, *, timeout: float = 30.0) -> tuple[str, ...]:
+        """Drain active effects and close, returning run IDs forced to stop.
+
+        ``timeout`` bounds the grace period; cleanup is always awaited afterward.
+        Zero requests immediate shutdown. Submissions are rejected while
+        draining; observation, input delivery, and cancellation remain available
+        until storage closes. Repeated callers share the first shutdown and its
+        timeout. Cancelling a caller waits for cleanup before propagating.
+
+        Returns:
+            Sorted IDs of local runs that exceeded the grace period.
+
+        Raises:
+            ValueError: If the timeout is not finite and nonnegative.
+            asyncio.CancelledError: After cleanup if the caller is cancelled.
+
+        """
+        if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout < 0:
+            msg = "timeout must be finite and nonnegative"
+            raise ValueError(msg)
+        if self._shutdown_task is None:
+            self._check_running()
+            self._accepting = False
+            self._draining.set()
+            self._shutdown_task = asyncio.create_task(self._close(timeout))
         try:
-            await asyncio.shield(cleanup)
+            return await asyncio.shield(self._shutdown_task)
         except asyncio.CancelledError:
-            await finish_task(cleanup)
+            await finish_task(self._shutdown_task)
             raise
 
-    async def _close(self) -> None:
+    async def _close(self, grace_period: float) -> tuple[str, ...]:
         try:
             if self._dispatcher is not None:
                 self._dispatcher.cancel()
                 await asyncio.gather(self._dispatcher, return_exceptions=True)
                 self._dispatcher = None
-            tasks = [active.task for active in self._active.values()]
-            for task in tasks:
+            # A submission accepted before draining must finish its durable
+            # write before the database can close.
+            async with self._submission_lock:
+                pass
+            runs = {run_id: active.task for run_id, active in self._active.items()}
+            pending: set[asyncio.Task[None]] = set()
+            if runs:
+                _, pending = await asyncio.wait(runs.values(), timeout=grace_period)
+            forced = tuple(sorted(key for key, task in runs.items() if task in pending))
+            if forced:
+                logging.getLogger(__name__).warning(
+                    "scheduler shutdown grace period expired; stopping runs %s", forced
+                )
+            for task in pending:
                 task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            await asyncio.gather(*runs.values(), return_exceptions=True)
+            return forced
         finally:
+            self._running = False
             try:
                 if self._storage is not None:
-                    await self._storage.close()
+                    await self._storage._shutdown()
             finally:
                 self._storage = None
 
@@ -197,20 +258,24 @@ class SQLiteScheduler(Scheduler):
         *args: _P.args,
         **kwargs: _P.kwargs,
     ) -> Run[_T, _Ports]:
-        self._check_running()
-        ref = workflow.ref if isinstance(workflow, Workflow) else workflow
-        key = ref.name
-        local = self._registry.get(key)
-        if local is not None and local.ref._identity != ref._identity:
-            msg = "submitted reference does not match registered workflow contract"
-            raise ContractMismatchError(msg)
-        if isinstance(workflow, Workflow) and local is None:
-            self._registry[key] = workflow
-            await self._job_wake()
-        seed = await self._job_submit(
-            run_id, ref._identity, ref._encode(*args, **kwargs)
-        )
-        return _Run(self, ref, run_id, seed)
+        async with self._submission_lock:
+            self._check_running()
+            if not self._accepting:
+                msg = "scheduler is shutting down"
+                raise RuntimeError(msg)
+            ref = workflow.ref if isinstance(workflow, Workflow) else workflow
+            key = ref.name
+            local = self._registry.get(key)
+            if local is not None and local.ref._identity != ref._identity:
+                msg = "submitted reference does not match registered workflow contract"
+                raise ContractMismatchError(msg)
+            if isinstance(workflow, Workflow) and local is None:
+                self._registry[key] = workflow
+                await self._job_wake()
+            seed = await self._job_submit(
+                run_id, ref._identity, ref._encode(*args, **kwargs)
+            )
+            return _Run(self, ref, run_id, seed)
 
     @override
     async def open(
@@ -235,14 +300,22 @@ class SQLiteScheduler(Scheduler):
         self, run_id: str
     ) -> tuple[RunState, PromiseCompleteEntry | None, str | None, FailureKind | None]:
         self._check_running()
-        key = validate_id(run_id, "run_id")
-        job = await self._store.job_get(self._namespace, key)
-        header = await read_header(self._store, run_id=key)
-        definition = cast("dict[str, JSONValue]", json.loads(job.contract))
-        if header is not None and (header.get("ref") != {"name": definition["name"]}):
-            msg = "history contract does not match scheduling envelope"
-            raise ContractMismatchError(msg)
-        outcome = await read_outcome(self._store, key)
+        return await self._observe(self._store, validate_id(run_id, "run_id"))
+
+    @staticmethod
+    async def _observe(
+        store: SQLiteStore, run_id: str
+    ) -> tuple[RunState, PromiseCompleteEntry | None, str | None, FailureKind | None]:
+        job, record, outcomes = await store._read_observation(run_id)
+        if record is not None:
+            header = decode_header(*record)
+            definition = cast("dict[str, JSONValue]", json.loads(job.contract))
+            if header["ref"] != {"name": definition["name"]}:
+                msg = "history contract does not match scheduling envelope"
+                raise ContractMismatchError(msg)
+        outcome = first_outcome([
+            (offset, decode_record(event, offset)) for offset, event in outcomes
+        ])
         if outcome is not None:
             return RunState(outcome_state(outcome)), outcome, None, None
         if job.state in {"succeeded", "failed", "cancelled"} and job.error_kind is None:
@@ -258,6 +331,10 @@ class SQLiteScheduler(Scheduler):
         self._check_running()
         return self._store.watch(run_id)
 
+    def watch_result(self, run_id: str) -> Callable[[], Awaitable[None]]:
+        self._check_running()
+        return self._store.watch(run_id, status_only=True)
+
     async def cancel(self, run_id: str) -> None:
         self._check_running()
         await self._job_cancel(validate_id(run_id, "run_id"))
@@ -272,16 +349,18 @@ class SQLiteScheduler(Scheduler):
         identity: str,
     ) -> _OutputReader[_V]:
         self._check_running()
+        store = self._store
+        key = validate_id(run_id, "run_id")
         return _OutputReader(
-            self._store,
+            store,
             ref.codec,
             port,
             after=after,
             prefetch=prefetch,
-            run_id=validate_id(run_id, "run_id"),
+            run_id=key,
             identity=identity,
-            state=lambda: self._output_state(run_id, port.name),
-            watch=functools.partial(self.watch, run_id),
+            state=functools.partial(self._output_state, store, key, port.name),
+            watch=functools.partial(store.watch, key),
         )
 
     async def deliver(
@@ -310,12 +389,16 @@ class SQLiteScheduler(Scheduler):
         )
         await self._inbox_post(message_id, key, kind, port, payload)
 
-    async def _output_state(self, run_id: str, port: str) -> tuple[str | None, bool]:
-        key = validate_id(run_id, "run_id")
-        await self._store.job_get(self._namespace, key)
-        terminal = await read_outcome(self._store, key) is not None
-        streams = await entries(self._store, key, "stream.create", f"__output__:{port}")
-        return (streams[0][1]["id"] if streams else None, terminal)
+    async def _output_state(
+        self, store: SQLiteStore, run_id: str, port: str
+    ) -> tuple[str | None, bool, Exception | None]:
+        state, outcome, error, kind = await self._observe(store, run_id)
+        streams = await entries(store, run_id, "stream.create", f"__output__:{port}")
+        return (
+            streams[0][1]["id"] if streams else None,
+            outcome is not None,
+            scheduling_error(state, error, kind) if outcome is None else None,
+        )
 
     async def _cancel_queued(self, job: ScheduledRun) -> None:
         token = await acquire_claim(self._store, job.id)
@@ -441,7 +524,7 @@ class SQLiteScheduler(Scheduler):
                 pass
 
     async def _dispatch_job(self, job: ScheduledRun) -> None:
-        if job.id in self._active:
+        if not self._accepting or job.id in self._active:
             return
         workflow = None
         if not job.cancelled:
@@ -494,8 +577,16 @@ class SQLiteScheduler(Scheduler):
                     cancelled.set()
                 await self._store.job_state(self._namespace, job.id, RunState.RUNNING)
                 if not await machine.run(
-                    cancelled, self._serve, suspend, idle_timeout=self._idle_timeout
+                    cancelled,
+                    self._serve,
+                    suspend,
+                    idle_timeout=self._idle_timeout,
+                    draining=self._draining,
                 ):
+                    if self._draining.is_set():
+                        await self._store.job_state(
+                            self._namespace, job.id, RunState.QUEUED
+                        )
                     return
         except InterruptedEffectError as error:
             await self._block_job(job, error, FailureKind.INTERRUPTED_EFFECT)

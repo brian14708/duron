@@ -23,9 +23,9 @@ jobs:
         uses: astral-sh/setup-uv@v7
       - name: Validate
         run: |
-          uv sync --locked
-          uv run pytest
-          uv run mypy
+          uv sync --locked --no-dev --group test --group typing
+          uv run --no-sync pytest
+          uv run --no-sync mypy
       - name: Build
         run: uv build
       - name: Publish

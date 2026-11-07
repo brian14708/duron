@@ -41,9 +41,10 @@ asyncio.run(main())
 
 Input `send()` and `close()` return after durable enqueueing; they do not wait
 for the workflow to accept the message. The active owner processes messages in
-insertion order. Messages for closed inputs or terminal runs are discarded.
-Processing rejections are logged rather than returned to the sender. Local
-encoding and contract validation still raise immediately.
+insertion order. New sends to closing or closed inputs, terminal runs, or runs
+with cancellation requested raise `PortClosedError`. Repeated closure is a
+no-op. A workflow can finish or be cancelled before consuming queued messages.
+Local encoding and contract validation also raise immediately.
 
 Reusing an `idempotency_key` with the same encoded value deduplicates delivery;
 conflicting reuse raises `PostConflictError`. Omit the key to send a new message
@@ -59,9 +60,11 @@ an independent reader. Direct iteration creates a fresh reader. Persist
 `reader.cursor` alongside the consumer's committed work, then pass it as `after` on reconnection.
 `prefetch` bounds reader buffering; it does not apply producer backpressure.
 
-Readers drain committed output before ending. A blocked run can still provide
-committed output, but its reader may then wait indefinitely. Await `run.result()` to observe the
-result or failure.
+Readers drain committed output before ending. If a run is blocked or scheduling
+fails without a workflow outcome, its reader drains the available values and
+then raises the same scheduling error as `run.result()`. After resolving a
+recoverable block, create a new reader from its saved cursor. Await `run.result()`
+to observe a recorded workflow result or application failure.
 
 Disconnecting a reader does not close workflow ports. To reconnect, reopen the
 run and create a reader with the saved cursor. An unfinished effect blocks

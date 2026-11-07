@@ -243,6 +243,7 @@ async def test_sqlite_scheduler_blocks_interrupted_effect_on_reopen(
                 pytest.fail("overlapping entry succeeded")
         run = await submit(scheduler)
         await asyncio.wait_for(started.wait(), 3)
+        await scheduler.shutdown(timeout=0)
     with pytest.raises(RuntimeError, match="not active"):
         await run.status()
     async with scheduler:
@@ -860,7 +861,8 @@ async def test_input_acceptance_recovery_and_output_reconnect(tmp_path: Path) ->
             is None
         )
         await run.port(Ports.commands).send(4, idempotency_key="second")
-        await run.port(Ports.commands).send(5)
+        with pytest.raises(PortClosedError):
+            await run.port(Ports.commands).send(5)
         other = await scheduler.submit(flow.ref, "other")
         with pytest.raises(ValueError, match="cursor"):
             other.port(Ports.events).reader(after=cursor)
@@ -978,7 +980,7 @@ async def test_job_failures_are_typed_and_retried_by_kind(
 
     monkeypatch.setattr(RunMachine, "load", load)
 
-    @duron.workflow
+    @duron.workflow(ports=Ports)
     async def flow(_ctx: duron.WorkflowContext) -> int:
         return 1
 
@@ -989,6 +991,9 @@ async def test_job_failures_are_typed_and_retried_by_kind(
         assert caught.value.kind is kind
         assert len(loads) == attempts
         assert (await run.status()).state is duron.RunState.FAILED
+        with pytest.raises(RunFailedError) as output_failure:
+            await asyncio.wait_for(anext(run.port(Ports.events).reader()), 3)
+        assert output_failure.value.kind is kind
 
 
 async def test_registration_wakes_blocked_run_and_drains_delivery_batches(

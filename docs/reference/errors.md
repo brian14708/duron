@@ -60,7 +60,7 @@ persists details as finite JSON; it never sends exception objects to the codec.
 
 | Error | Meaning and response |
 | --- | --- |
-| `PortClosedError` | A workflow input is closed and drained, or an effect output is closed. Host sends to closed inputs or terminal runs are discarded asynchronously. |
+| `PortClosedError` | A workflow input is closed and drained, or an effect output is closed. New host sends to closing or closed inputs, terminal runs, or runs with cancellation requested are rejected before enqueueing. |
 | `Interrupted` | An interruptible scope consumed one input; `value` contains its payload. |
 | `ChannelClosedError` | A scoped effect channel is closed. An uncaught instance in an effect becomes an application failure. |
 | `PostConflictError` | A delivery ID or posting key conflicts with existing content, or an append batch mixes existing and new IDs. |

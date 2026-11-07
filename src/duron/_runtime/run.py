@@ -36,8 +36,20 @@ _Ports = TypeVar("_Ports", bound=PortSet)
 _V = TypeVar("_V")
 
 
+def scheduling_error(
+    state: RunState, error: str | None, kind: FailureKind | None
+) -> Exception | None:
+    if error is None or state not in {RunState.FAILED, RunState.BLOCKED}:
+        return None
+    if kind is FailureKind.HISTORY_MISMATCH:
+        return HistoryMismatchError(error)
+    if kind is FailureKind.CONTRACT_MISMATCH:
+        return ContractMismatchError(error)
+    return RunFailedError(error, kind or FailureKind.INFRASTRUCTURE)
+
+
 class RunService(Protocol):
-    def watch(self, run_id: str) -> Callable[[], Awaitable[None]]: ...
+    def watch_result(self, run_id: str) -> Callable[[], Awaitable[None]]: ...
     async def observe(
         self, run_id: str
     ) -> tuple[
@@ -86,7 +98,7 @@ class RunHandle(Generic[_T, _Ports]):
 
     async def result(self) -> _T:
         while True:
-            wait = self.backend.watch(self.id)
+            wait = self.backend.watch_result(self.id)
             state, outcome, error, kind = await self.backend.observe(self.id)
             if outcome is not None:
                 if "error" in outcome and outcome["error"].get("cancelled"):
@@ -98,12 +110,8 @@ class RunHandle(Generic[_T, _Ports]):
                 return self.reference.codec.decode_json(
                     outcome["result"], self.reference.result_type
                 )
-            if error is not None and state in {RunState.FAILED, RunState.BLOCKED}:
-                if kind is FailureKind.HISTORY_MISMATCH:
-                    raise HistoryMismatchError(error)
-                if kind is FailureKind.CONTRACT_MISMATCH:
-                    raise ContractMismatchError(error)
-                raise RunFailedError(error, kind or FailureKind.INFRASTRUCTURE)
+            if failure := scheduling_error(state, error, kind):
+                raise failure
             await wait()
 
     async def cancel(self) -> None:
@@ -172,7 +180,7 @@ class OutputReader(AsyncIterator[_T]):
         prefetch: int = 64,
         run_id: str,
         identity: str,
-        state: Callable[[], Awaitable[tuple[str | None, bool]]],
+        state: Callable[[], Awaitable[tuple[str | None, bool, Exception | None]]],
         watch: Callable[[], Callable[[], Awaitable[None]]],
     ) -> None:
         self._backend = backend
@@ -205,7 +213,7 @@ class OutputReader(AsyncIterator[_T]):
         scanned = self._offset
         while True:
             wait = self._watch()
-            stream, terminal = await self._state()
+            stream, terminal, failure = await self._state()
             if stream is not None:
                 async for offset, entry in iter_entries(
                     self._backend,
@@ -225,4 +233,6 @@ class OutputReader(AsyncIterator[_T]):
                         yield value
             if terminal:
                 return
+            if failure is not None:
+                raise failure
             await wait()

@@ -32,6 +32,7 @@ class Operation:
     committed: PromiseCreateEntry | None = None
     started: bool = False
     reporting: bool = False
+    report_gate: asyncio.Lock = field(default_factory=asyncio.Lock)
     waiting_version: int | None = None
 
     @property

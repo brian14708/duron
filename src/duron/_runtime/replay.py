@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from duron._execution.posting import event_content
 from duron.errors import HistoryMismatchError, InterruptedEffectError
 
 if TYPE_CHECKING:
@@ -96,3 +97,9 @@ def validate_recorded_entry(expected: Entry, persisted: Entry) -> None:
             f"requested {requested!r}"
         )
         raise HistoryMismatchError(msg, expected=persisted_identity, actual=requested)
+    # Task-generated entries describe deterministic workflow decisions. Compare
+    # their serialized content, excluding time, so JSON booleans and integers
+    # cannot compare equal and changed stream payloads/routing cannot pass replay.
+    if event_content(expected) != event_content(persisted):
+        msg = f"operation content mismatch at id {expected['id']!r}"
+        raise HistoryMismatchError(msg, expected=persisted, actual=expected)

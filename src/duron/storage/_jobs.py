@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, TypeVar, cast
 from duron._execution.models import canonical_json
 from duron.errors import (
     FailureKind,
+    PortClosedError,
     PostConflictError,
     RunNotFoundError,
     SubmissionConflictError,
@@ -52,21 +53,23 @@ class SQLiteJobs:
         *,
         write: bool = False,
         run_id: str | None = None,
+        status_changed: bool = False,
     ) -> _R:
         raise NotImplementedError
 
-    async def job_get(self, namespace: str, run_id: str) -> ScheduledRun:
-        def get(conn: sqlite3.Connection) -> ScheduledRun:
-            row = conn.execute(
-                _SELECT_JOB + "FROM jobs WHERE namespace = ? AND run_id = ?",
-                (namespace, run_id),
-            ).fetchone()
-            if row is None:
-                msg = f"run {run_id!r} does not exist"
-                raise RunNotFoundError(msg)
-            return _row(row)
+    @staticmethod
+    def _get_job(conn: sqlite3.Connection, namespace: str, run_id: str) -> ScheduledRun:
+        row = conn.execute(
+            _SELECT_JOB + "FROM jobs WHERE namespace = ? AND run_id = ?",
+            (namespace, run_id),
+        ).fetchone()
+        if row is None:
+            msg = f"run {run_id!r} does not exist"
+            raise RunNotFoundError(msg)
+        return _row(row)
 
-        return await self._run(get)
+    async def job_get(self, namespace: str, run_id: str) -> ScheduledRun:
+        return await self._run(lambda conn: self._get_job(conn, namespace, run_id))
 
     async def job_submit(
         self, namespace: str, run_id: str, contract: bytes, inputs: bytes, seed: str
@@ -92,7 +95,7 @@ class SQLiteJobs:
                 raise SubmissionConflictError(msg)
             return cast("str", row[2])
 
-        return await self._run(submit, write=True, run_id=run_id)
+        return await self._run(submit, write=True, run_id=run_id, status_changed=True)
 
     async def job_candidates(
         self, namespace: str, after: str
@@ -157,7 +160,7 @@ class SQLiteJobs:
                 ),
             )
 
-        await self._run(update, write=True, run_id=run_id)
+        await self._run(update, write=True, run_id=run_id, status_changed=True)
 
     async def job_attempt_failed(
         self,
@@ -194,7 +197,7 @@ class SQLiteJobs:
                 ),
             )
 
-        await self._run(fail, write=True, run_id=run_id)
+        await self._run(fail, write=True, run_id=run_id, status_changed=True)
 
     async def job_cancel(self, namespace: str, run_id: str) -> None:
         def cancel(conn: sqlite3.Connection) -> None:
@@ -211,7 +214,7 @@ class SQLiteJobs:
                 msg = f"run {run_id!r} does not exist"
                 raise RunNotFoundError(msg)
 
-        await self._run(cancel, write=True, run_id=run_id)
+        await self._run(cancel, write=True, run_id=run_id, status_changed=True)
 
     async def job_suspend(
         self, namespace: str, run_id: str, deadline: float | None
@@ -228,18 +231,27 @@ class SQLiteJobs:
             )
             return bool(cursor.rowcount)
 
-        return await self._run(suspend, write=True, run_id=run_id)
+        return await self._run(suspend, write=True, run_id=run_id, status_changed=True)
 
     async def job_wake(self, namespace: str) -> None:
+        """Retry blocks that registration can repair, preserving uncertain work."""
+
         def wake(conn: sqlite3.Connection) -> None:
             conn.execute(
                 "UPDATE jobs SET state = 'queued', retry_at = 0, "
                 "error = NULL, error_kind = NULL, updated_at = ? "
-                "WHERE namespace = ? AND state = 'blocked'",
-                (time.time(), namespace),
+                "WHERE namespace = ? AND state = 'blocked' "
+                "AND (error_kind IS NULL OR error_kind IN (?, ?, ?))",
+                (
+                    time.time(),
+                    namespace,
+                    FailureKind.UNAVAILABLE,
+                    FailureKind.CONTRACT_MISMATCH,
+                    FailureKind.HISTORY_MISMATCH,
+                ),
             )
 
-        await self._run(wake, write=True)
+        await self._run(wake, write=True, status_changed=True)
 
     async def inbox_post(
         self,
@@ -269,23 +281,51 @@ class SQLiteJobs:
                     msg = "input idempotency key was reused with different content"
                     raise PostConflictError(msg)
                 return
-            now = time.time()
-            conn.execute(
-                "INSERT INTO inbox (id, namespace, run_id, kind, port, payload) "
-                "SELECT ?, namespace, run_id, ?, ?, ? FROM jobs "
-                "WHERE namespace = ? AND run_id = ? "
-                "AND state NOT IN ('succeeded', 'failed', 'cancelled') "
-                "ON CONFLICT(namespace, run_id, id) DO NOTHING",
-                (inbox_id, kind, port, payload.decode(), namespace, run_id),
-            )
-            row = conn.execute(
+            pending = conn.execute(
                 "SELECT kind, port, payload FROM inbox "
                 "WHERE namespace = ? AND run_id = ? AND id = ?",
                 (namespace, run_id, inbox_id),
             ).fetchone()
-            if row is not None and row != (kind, port, payload.decode()):
-                msg = "input idempotency key was reused with different content"
-                raise PostConflictError(msg)
+            if pending is not None:
+                if pending != (kind, port, payload.decode()):
+                    msg = "input idempotency key was reused with different content"
+                    raise PostConflictError(msg)
+                return
+            job = conn.execute(
+                "SELECT state, cancelled FROM jobs WHERE namespace = ? AND run_id = ?",
+                (namespace, run_id),
+            ).fetchone()
+            if job is None:
+                msg = f"run {run_id!r} does not exist"
+                raise RunNotFoundError(msg)
+            if job[0] in {"succeeded", "failed", "cancelled"} or job[1]:
+                if kind == "close":
+                    return
+                msg = "run is terminal or cancellation has been requested"
+                raise PortClosedError(msg)
+            last_input = conn.execute(
+                "SELECT json_extract(data, '$.closed') FROM log_entries "
+                "WHERE namespace = ? AND run_id = ? "
+                "AND event_type = 'input.accept' AND event_key = ? "
+                "ORDER BY offset DESC LIMIT 1",
+                (namespace, run_id, port),
+            ).fetchone()
+            closing = conn.execute(
+                "SELECT 1 FROM inbox WHERE namespace = ? AND run_id = ? "
+                "AND port = ? AND kind = 'close' LIMIT 1",
+                (namespace, run_id, port),
+            ).fetchone()
+            if (last_input is not None and last_input[0]) or closing is not None:
+                if kind == "close":
+                    return
+                msg = f"input port {port!r} is closed"
+                raise PortClosedError(msg)
+            now = time.time()
+            conn.execute(
+                "INSERT INTO inbox (id, namespace, run_id, kind, port, payload) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (inbox_id, namespace, run_id, kind, port, payload.decode()),
+            )
             conn.execute(
                 "UPDATE jobs SET retry_at = 0, updated_at = ? "
                 "WHERE namespace = ? AND run_id = ? AND state = 'suspended'",

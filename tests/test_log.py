@@ -174,6 +174,32 @@ async def test_completed_job_retains_event_ids(tmp_path: Path) -> None:
         assert (await reopened.job_get("default", "run")).state == "succeeded"
 
 
+async def test_failed_job_finish_rolls_back_history(tmp_path: Path) -> None:
+    path = tmp_path / "finish.db"
+    outcome = Event("outcome", b"null")
+    async with SQLiteStore(path) as store:
+        await store.job_submit("default", "run", b'{"name":"flow"}', b"{}", "root")
+        token = await store.claim("run")
+        with closing(sqlite3.connect(path)) as connection:
+            connection.executescript("""
+                CREATE TRIGGER reject_success BEFORE UPDATE OF state ON jobs
+                WHEN NEW.state = 'succeeded'
+                BEGIN
+                    SELECT RAISE(ABORT, 'simulated finish failure');
+                END;
+            """)
+            connection.commit()
+
+        with pytest.raises(StorageError, match="simulated finish failure"):
+            await store.finish("run", token, [outcome], "succeeded")
+        assert await store.read_event("run", outcome.id) is None
+        assert (await store.job_get("default", "run")).state == "queued"
+
+        await store.finish("run", token, [outcome], "failed")
+        assert [record for _, record in await store.read("run")] == [outcome]
+        assert (await store.job_get("default", "run")).state == "failed"
+
+
 @pytest.mark.parametrize("version", [0, 20261020])
 async def test_sqlite_rejects_unsupported_schema(tmp_path: Path, version: int) -> None:
     path = tmp_path / "old.db"

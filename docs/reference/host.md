@@ -12,9 +12,11 @@ see [workflow and host ports](../guides/host-ports.md).
 | `await run.port(Ports.items).close()` | Enqueue closure after earlier values. |
 
 The scheduler delivers queued input to the local run owner in insertion order.
-A successful send confirms that the message was durably enqueued. Messages for
-closed inputs or terminal runs are discarded, and processing rejections are
-logged. An interrupted send may already have committed.
+A successful send confirms durable enqueueing, not consumption. New sends to
+closing or closed inputs, terminal runs, or runs with cancellation requested
+raise `PortClosedError`. Closing an already closed input is a no-op. A workflow
+can finish or be cancelled before reading an enqueued message. An interrupted
+send may already have committed.
 
 To retry a send, reuse its `idempotency_key` and encoded value. An identical
 retry is deduplicated, including after input closure. Reusing the key with a
@@ -32,10 +34,12 @@ Ownership covers all namespaces; a second active scheduler on that file raises
 | `run.port(Ports.events).reader(after=None, prefetch=64)` | Create an independent output reader, optionally resuming from a cursor. |
 | `async for value in run.port(Ports.events)` | Iterate a fresh output reader. |
 
-Readers drain committed values before ending. They do not propagate workflow
-failures; await `run.result()` to observe the result or error. A blocked run or a
-scheduling failure without a workflow outcome leaves outputs open, so a reader
-may wait indefinitely after draining the available values.
+Readers drain committed values before ending. Recorded workflow failures are
+observed through `run.result()`. If a run is blocked or scheduling fails without
+a workflow outcome, the reader drains its committed values and then raises the
+same scheduling error as `run.result()`. This includes `HistoryMismatchError`,
+`ContractMismatchError`, and `RunFailedError`. Its cursor retains the last yielded
+value. After resolving a recoverable block, create a new reader from that cursor.
 
 `prefetch` must be a positive integer. It bounds reader buffering without
 applying backpressure to the producer.
@@ -53,8 +57,9 @@ different run and cannot use that cursor.
 ## Reader and scheduler lifetime
 
 Dropping a reader leaves execution running and workflow ports open. Closing
-the scheduler stops local execution. Open a new scheduler context, reopen the
-run, and recreate its readers to continue reading. If an unfinished effect
+the scheduler stops local execution and wakes pending result and output waits
+with `RuntimeError` once the store closes. Open a new scheduler context, reopen
+the run, and recreate its readers to continue reading. If an unfinished effect
 blocks recovery, its committed output is still available.
 
 ## ::: duron.OutputCursor

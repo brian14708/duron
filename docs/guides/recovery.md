@@ -24,7 +24,10 @@ When replay finds an effect call without a final outcome, Duron reports the
 interrupted effect and does not invoke it again. A scheduled run becomes
 `BLOCKED`; start a new run with a new ID after resolving any external work.
 Completed effects replay their recorded outcomes. Success, failure, and
-cancellation are each final.
+cancellation are each final. Runs blocked by interrupted effects or corrupt
+history remain blocked across scheduler restarts; startup does not replay them
+again. Registration can still wake runs blocked by unavailable or incompatible
+implementations.
 
 Result validation or encoding failures that raise `TypeError` or `ValueError`
 are recorded as application failures. Duron does not retry the effect.
@@ -99,7 +102,12 @@ dataclasses, tuples, dates, or other Python objects from annotations. See the
 ## Change definitions and codecs
 
 Names identify workflow and effect definitions; Duron does not fingerprint
-their code. Keep changes compatible with existing runs, or choose a new name
+their code. Replay compares recorded deterministic operations, including effect
+arguments, output payloads, stream names, and routing. A changed operation raises
+`HistoryMismatchError` before the workflow continues. Timestamps and JSON object
+key order do not affect this comparison. This detects changes to recorded
+operations; it cannot validate arbitrary Python computations or unrecorded
+external state. Keep changes compatible with existing runs, or choose a new name
 and run ID for incompatible workflows. Keep old definitions and codecs
 available to finish existing runs. Evolve `decode_json` to accept previously
 persisted values, using in-band version tags when needed.

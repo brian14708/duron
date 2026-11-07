@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import json
 import sqlite3
+import sys
 import threading
 import time
 import uuid
@@ -17,12 +19,13 @@ from duron._tasks import finish_task
 from duron.errors import ClaimBusyError, ClaimLostError, PostConflictError, StorageError
 from duron.storage._jobs import SQLiteJobs
 from duron.storage._protocol import ClaimToken, Event, validate_id
+from duron.storage._timeout import pause_write_timeout
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Generator, Sequence
     from types import TracebackType
 
-    from duron.storage._protocol import TerminalState
+    from duron.storage._protocol import ScheduledRun, TerminalState
 
 _R = TypeVar("_R")
 
@@ -86,12 +89,23 @@ def _close_connections(
             ownership.close()
 
 
+def _connect(path: str | Path, *, timeout: float) -> sqlite3.Connection:
+    # Duron sets transaction boundaries with SQL on every supported Python.
+    if sys.version_info >= (3, 12):
+        return sqlite3.connect(
+            path, timeout=timeout, check_same_thread=False, autocommit=True
+        )
+    return sqlite3.connect(
+        path, timeout=timeout, check_same_thread=False, isolation_level=None
+    )
+
+
 class SQLiteStore(SQLiteJobs):
     """SQLite histories owned by one store at a time.
 
     A retained connection uses a five second busy timeout
-    and WAL with ``synchronous=NORMAL``. A power loss may lose the most recent
-    committed transactions. A cancelled offloaded write may have committed.
+    and WAL with ``synchronous=FULL`` so acknowledged transactions are synced
+    to durable storage. A cancelled offloaded write may have committed.
     Use ``async with SQLiteStore(path)`` or ``await store.close()`` to release
     the connection promptly.
     """
@@ -104,10 +118,15 @@ class SQLiteStore(SQLiteJobs):
         self._changes: weakref.WeakValueDictionary[str | None, asyncio.Event] = (
             weakref.WeakValueDictionary()
         )
+        self._status_changes: weakref.WeakValueDictionary[str | None, asyncio.Event] = (
+            weakref.WeakValueDictionary()
+        )
         self._operations = asyncio.Lock()
+        self._report_slots = asyncio.Semaphore(256)
         self._loop: asyncio.AbstractEventLoop | None = None
         self._claims: dict[str, ClaimToken] = {}
         self._entered = False
+        self._permanently_closed = False
         self._finalizer: weakref.finalize[[], SQLiteStore] | None = None
 
     async def __aenter__(self) -> Self:
@@ -134,28 +153,56 @@ class SQLiteStore(SQLiteJobs):
         """
         await self._offload(self._close)
 
-    def watch(self, run_id: str | None = None) -> Callable[[], Awaitable[None]]:
+    async def _shutdown(self) -> None:
+        """Close a scheduler-owned store and wake its observers."""
+        self._permanently_closed = True
+        try:
+            await self.close()
+        finally:
+            for changes in (self._changes, self._status_changes):
+                for changed in tuple(changes.values()):
+                    changed.set()
+                changes.clear()
+
+    def watch(
+        self, run_id: str | None = None, *, status_only: bool = False
+    ) -> Callable[[], Awaitable[None]]:
         """Capture a commit notification before reading, optionally for one run.
+
+        ``status_only`` ignores intermediate history and inbox commits.
 
         Returns:
             A function to await when the read finds nothing ready.
 
         """
+        self._check_open()
         self._loop = asyncio.get_running_loop()
-        changed = self._changes.get(run_id)
+        changes = self._status_changes if status_only else self._changes
+        changed = changes.get(run_id)
         if changed is None:
             changed = asyncio.Event()
-            self._changes[run_id] = changed
+            changes[run_id] = changed
 
         async def wait() -> None:
             await changed.wait()
+            self._check_open()
 
         return wait
 
-    def _notify(self, run_id: str | None) -> None:
+    def _notify(self, run_id: str | None, *, status_changed: bool = False) -> None:
         for key in {None, run_id}:
             if changed := self._changes.pop(key, None):
                 changed.set()
+        if status_changed:
+            keys = tuple(self._status_changes) if run_id is None else (None, run_id)
+            for key in keys:
+                if changed := self._status_changes.pop(key, None):
+                    changed.set()
+
+    def _check_open(self) -> None:
+        if self._permanently_closed:
+            msg = "SQLite store is closed"
+            raise RuntimeError(msg)
 
     def _close(self) -> None:
         with self._connection_lock:
@@ -195,6 +242,10 @@ class SQLiteStore(SQLiteJobs):
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         if version == 2026102003:
             conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_inbox_close "
+                "ON inbox (namespace, run_id, port) WHERE kind = 'close'"
+            )
             return
         if (
             version != 0
@@ -282,6 +333,8 @@ class SQLiteStore(SQLiteJobs):
             );
             CREATE INDEX IF NOT EXISTS idx_inbox_run
                 ON inbox (namespace, run_id, sequence);
+            CREATE INDEX IF NOT EXISTS idx_inbox_close
+                ON inbox (namespace, run_id, port) WHERE kind = 'close';
             CREATE TRIGGER IF NOT EXISTS clear_terminal_inbox
                 AFTER UPDATE OF state ON jobs
                 WHEN NEW.state IN ('succeeded', 'failed', 'cancelled')
@@ -295,22 +348,23 @@ class SQLiteStore(SQLiteJobs):
 
     @contextlib.contextmanager
     def _connection(
-        self, *, write: bool = False, run_id: str | None = None
+        self,
+        *,
+        write: bool = False,
+        run_id: str | None = None,
+        status_changed: bool = False,
     ) -> Generator[sqlite3.Connection, None, None]:
-        try:  # ruff: ignore[too-many-nested-blocks]
+        try:
             # Offloaded calls may use different threads. Hold this lock for the
             # whole transaction so a shared connection never interleaves calls.
             with self._connection_lock:
+                self._check_open()
                 conn = self._conn
                 if conn is None:
                     self._path.parent.mkdir(parents=True, exist_ok=True)
                     ownership = None
                     if str(self._path) != ":memory:":
-                        ownership = sqlite3.connect(
-                            str(self._path) + ".lock",
-                            timeout=0,
-                            check_same_thread=False,
-                        )
+                        ownership = _connect(str(self._path) + ".lock", timeout=0)
                         try:
                             ownership.execute("BEGIN EXCLUSIVE")
                         except sqlite3.Error as error:
@@ -318,10 +372,8 @@ class SQLiteStore(SQLiteJobs):
                             msg = "SQLite database is already owned by another store"
                             raise StorageError(msg) from error
                     try:
-                        conn = sqlite3.connect(
-                            self._path, timeout=5.0, check_same_thread=False
-                        )
-                        conn.execute("PRAGMA synchronous=NORMAL")
+                        conn = _connect(self._path, timeout=5.0)
+                        conn.execute("PRAGMA synchronous=FULL")
                         conn.execute("PRAGMA foreign_keys=ON")
                         self._initialize(conn)
                     except BaseException:
@@ -339,13 +391,16 @@ class SQLiteStore(SQLiteJobs):
                 try:
                     yield conn
                     if write:
-                        conn.commit()
-                        if self._loop is not None and not self._loop.is_closed():
-                            with contextlib.suppress(RuntimeError):
-                                self._loop.call_soon_threadsafe(self._notify, run_id)
+                        conn.execute("COMMIT")
                 except BaseException:
-                    conn.rollback()
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
                     raise
+                if write and self._loop is not None and not self._loop.is_closed():
+                    with contextlib.suppress(RuntimeError):
+                        self._loop.call_soon_threadsafe(
+                            partial(self._notify, run_id, status_changed=status_changed)
+                        )
         except sqlite3.IntegrityError as exc:
             msg = str(exc)
             if "log_entries.namespace, log_entries.run_id, log_entries.id" in msg:
@@ -362,9 +417,12 @@ class SQLiteStore(SQLiteJobs):
         *,
         write: bool = False,
         run_id: str | None = None,
+        status_changed: bool = False,
     ) -> _R:
         def execute() -> _R:
-            with self._connection(write=write, run_id=run_id) as connection:
+            with self._connection(
+                write=write, run_id=run_id, status_changed=status_changed
+            ) as connection:
                 return operation(connection)
 
         return await self._offload(execute)
@@ -372,13 +430,28 @@ class SQLiteStore(SQLiteJobs):
     async def _offload(self, operation: Callable[[], _R]) -> _R:
         # Serialize before entering the thread pool; SQLite has one connection.
         # Keep the slot until an offloaded operation has actually finished.
-        async with self._operations:
-            pending = asyncio.create_task(asyncio.to_thread(operation))
-            try:
-                return await asyncio.shield(pending)
-            except asyncio.CancelledError:
-                await finish_task(pending)
-                raise
+        with pause_write_timeout():
+            await self._operations.acquire()
+        try:
+            # The default executor can also have unrelated work queued. Start
+            # the write budget when its thread actually begins execution.
+            with pause_write_timeout() as resume:
+                loop = asyncio.get_running_loop()
+
+                def execute() -> _R:
+                    if resume is not None:
+                        loop.call_soon_threadsafe(resume, loop.time())
+                    return operation()
+
+                context = contextvars.copy_context()
+                pending = loop.run_in_executor(None, context.run, execute)
+                try:
+                    return await asyncio.shield(pending)
+                except asyncio.CancelledError:
+                    await finish_task(pending)
+                    raise
+        finally:
+            self._operations.release()
 
     async def claim(self, run_id: str) -> ClaimToken:
         run_key = validate_id(run_id, "run_id")
@@ -475,7 +548,7 @@ class SQLiteStore(SQLiteJobs):
             )
             return offsets
 
-        return await self._run(finish, write=True, run_id=run_key)
+        return await self._run(finish, write=True, run_id=run_key, status_changed=True)
 
     async def read_event(self, run_id: str, event_id: str) -> tuple[int, Event] | None:
         run_key = validate_id(run_id, "run_id")
@@ -531,6 +604,17 @@ class SQLiteStore(SQLiteJobs):
             Matching events in offset order.
 
         """
+        return await self._run(
+            lambda conn: self._read_by_type(conn, run_id, event_type, event_key)
+        )
+
+    def _read_by_type(
+        self,
+        conn: sqlite3.Connection,
+        run_id: str,
+        event_type: str,
+        event_key: str | None,
+    ) -> list[tuple[int, Event]]:
         query = (
             "SELECT offset,id,data,stream_id FROM log_entries "
             "WHERE namespace=? AND run_id=? AND event_type=?"
@@ -540,8 +624,27 @@ class SQLiteStore(SQLiteJobs):
             query += " AND event_key=?"
             params.append(event_key)
 
-        def select(conn: sqlite3.Connection) -> list[tuple[int, Event]]:
-            rows = conn.execute(query + " ORDER BY offset", params).fetchall()
-            return [_event_row(row) for row in rows]
+        rows = conn.execute(query + " ORDER BY offset", params).fetchall()
+        return [_event_row(row) for row in rows]
+
+    async def _read_observation(
+        self, run_id: str
+    ) -> tuple[ScheduledRun, tuple[int, Event] | None, Sequence[tuple[int, Event]]]:
+        def select(
+            conn: sqlite3.Connection,
+        ) -> tuple[ScheduledRun, tuple[int, Event] | None, Sequence[tuple[int, Event]]]:
+            job = self._get_job(conn, self._namespace, run_id)
+            row = conn.execute(
+                "SELECT offset, id, data, stream_id FROM log_entries "
+                "WHERE namespace = ? AND run_id = ? ORDER BY offset LIMIT 1",
+                (self._namespace, run_id),
+            ).fetchone()
+            if row is None:
+                return job, None, ()
+            header = _event_row(row)
+            outcomes = self._read_by_type(
+                conn, run_id, "promise.complete", header[1].id
+            )
+            return job, header, outcomes
 
         return await self._run(select)

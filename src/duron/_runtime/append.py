@@ -14,6 +14,7 @@ from duron.errors import (
     PostConflictError,
     StorageError,
 )
+from duron.storage._timeout import write_timeout
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -239,10 +240,9 @@ class AppendWriter:
     async def _append_batch(
         self, records: Sequence[Event], terminal_state: TerminalState | None
     ) -> tuple[int, ...]:
-        # SQLiteStore waits up to five seconds for a writer lock. Keep the
-        # client budget above that window so normal contention is retried with
-        # the same immutable event IDs instead of being reported ambiguous.
-        async with asyncio.timeout(6):
+        # SQLite can wait five seconds for a writer lock. Local connection and
+        # executor queues pause this budget until storage execution starts.
+        async with write_timeout(6):
             while True:
                 self.check_open()
                 try:

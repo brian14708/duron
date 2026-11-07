@@ -7,13 +7,13 @@ import contextlib
 from typing import TYPE_CHECKING, TypeVar
 
 if TYPE_CHECKING:
-    from asyncio import Task
+    from asyncio import Future
 
 _T = TypeVar("_T")
 
 
-async def finish_task(task: Task[_T]) -> _T:
-    """Finish an already started task without forwarding caller cancellation.
+async def finish_task(task: Future[_T]) -> _T:
+    """Join work that has already started without forwarding caller cancellation.
 
     Call from cancellation handlers to join mandatory cleanup before re-raising
     the original cancellation. The task's own exception still propagates.

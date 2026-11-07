@@ -40,6 +40,7 @@ from duron.errors import (
     PortClosedError,
     PostConflictError,
 )
+from duron.storage._sqlite import SQLiteStore
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -86,6 +87,13 @@ class ExecutionSession:
         self._writer = writer
         self._check_ingress = check_ingress
         self._wait_for_append = wait_for_append
+        # Share admission across all runs using a SQLite connection. Otherwise
+        # completion lookups can flood the queue ahead of durable outcomes.
+        self._report_slots = (
+            backend._report_slots
+            if isinstance(backend, SQLiteStore)
+            else asyncio.Semaphore(256)
+        )
 
     def _validate_execution(self, request: ExecutionRequest[_R]) -> None:
         if (
@@ -147,7 +155,18 @@ class ExecutionSession:
         self, request: ExecutionRequest[_R], entry: PromiseCompleteEntry
     ) -> Receipt:
         entry = copy.deepcopy(entry)
-        async with self._state.channel_gate:
+        pending = self._state.operations.get(request._context.identity.operation_id)
+        effect = pending.effect if pending is not None else None
+        # Independent outcomes can enter the append queue concurrently. Effects
+        # with handles still serialize closure with stream/control reporting.
+        gate = (
+            pending.report_gate
+            if pending is not None
+            and effect is not None
+            and not effect.operation.handles
+            else self._state.channel_gate
+        )
+        async with gate, self._report_slots:
             operation = await self._operation_for_request(request)
             id_ = request._context.identity.operation_id
             if entry["promise_id"] != id_:
@@ -184,7 +203,7 @@ class ExecutionSession:
         entry: StreamEmitEntry,
     ) -> Receipt:
         entry = copy.deepcopy(entry)
-        async with self._state.channel_gate:
+        async with self._state.channel_gate, self._report_slots:
             operation = await self._operation_for_request(request)
             id_ = request._context.identity.operation_id
             state = self._state.channels.get(reference.channel_id)
@@ -240,7 +259,7 @@ class ExecutionSession:
             "stream_id": reference.channel_id,
             "value": copy.deepcopy(payload),
         }
-        async with self._state.channel_gate:
+        async with self._state.channel_gate, self._report_slots:
             self._check_ingress()
             state = self._state.channels.get(reference.channel_id)
             if (

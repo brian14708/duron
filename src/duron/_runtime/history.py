@@ -15,16 +15,22 @@ from duron.storage._sqlite import SQLiteStore
 
 if TYPE_CHECKING:
     from duron._history.entries import Entry, PromiseCompleteEntry
-    from duron.storage._protocol import EventReader, TerminalState
+    from duron.storage._protocol import Event, EventReader, TerminalState
 
 
-async def read_outcome(store: EventReader, run_id: str) -> PromiseCompleteEntry | None:
-    header = await read_header(store, run_id=run_id)
-    if header is None:
-        return None
-    for _offset, entry in await entries(
-        store, run_id, "promise.complete", header["id"]
-    ):
+async def read_outcome(
+    store: EventReader, run_id: str, *, promise_id: str | None = None
+) -> PromiseCompleteEntry | None:
+    if promise_id is None:
+        header = await read_header(store, run_id=run_id)
+        if header is None:
+            return None
+        promise_id = header["id"]
+    return first_outcome(await entries(store, run_id, "promise.complete", promise_id))
+
+
+def first_outcome(records: list[tuple[int, Entry]]) -> PromiseCompleteEntry | None:
+    for _offset, entry in records:
         if entry["type"] == "promise.complete":
             return entry
     return None
@@ -55,7 +61,7 @@ def entry_key(entry: Entry) -> object:
     return None
 
 
-class InitParams(TypedDict):
+class InitParams(TypedDict, closed=True):
     args: list[JSONValue]
     kwargs: dict[str, JSONValue]
     id: str
@@ -71,26 +77,21 @@ async def read_header(backend: EventReader, *, run_id: str) -> InitParams | None
     Returns:
         The decoded header, or ``None`` when the selected log is empty.
 
-    Raises:
-        HistoryMismatchError: If the header is missing or malformed.
-
     """
-    async for _offset, entry in iter_entries(backend, run_id, page_size=1):
-        if entry["type"] != "promise.create":
-            msg = "persisted run is missing its creation header"
-            raise HistoryMismatchError(msg)
-        args, kwargs, ref = entry.get("args"), entry.get("kwargs"), entry.get("ref")
-        if args is not None and kwargs is not None and ref is not None:
-            header: InitParams = {
-                "args": args,
-                "kwargs": kwargs,
-                "id": entry["id"],
-                "ref": ref,
-            }
-            return header
+    page = await backend.read(run_id, limit=1)
+    return decode_header(*page[0]) if page else None
+
+
+def decode_header(offset: int, record: Event) -> InitParams:
+    entry = decode_record(record, offset)
+    if entry["type"] != "promise.create":
+        msg = "persisted run is missing its creation header"
+        raise HistoryMismatchError(msg)
+    args, kwargs, ref = entry.get("args"), entry.get("kwargs"), entry.get("ref")
+    if args is None or kwargs is None or ref is None:
         msg = "persisted run header is malformed"
         raise HistoryMismatchError(msg)
-    return None
+    return {"args": args, "kwargs": kwargs, "id": entry["id"], "ref": ref}
 
 
 def outcome_state(outcome: PromiseCompleteEntry) -> TerminalState:

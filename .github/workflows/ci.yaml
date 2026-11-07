@@ -27,20 +27,35 @@ jobs:
         with:
           enable-cache: true
       - name: Sync dependencies
-        run: uv sync --locked
+        run: uv sync --locked --no-dev --group test
       - name: Run tests
-        run: uv run pytest
+        run: uv run --no-sync pytest
       - name: Run examples
-        run: uv run python examples/hello_world.py "$RUNNER_TEMP/hello.db"
+        run: uv run --no-sync python examples/hello_world.py "$RUNNER_TEMP/hello.db"
+
+  static-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - name: Sync dependencies
+        run: uv sync --locked --no-dev --group lint --group typing --group test
       - name: Run linter
-        run: uv run ruff check
+        run: uv run --no-sync ruff check
       - name: Run formatter
-        run: uv run ruff format --check
+        run: uv run --no-sync ruff format --check
       - name: Run mypy
-        run: uv run mypy
+        run: uv run --no-sync mypy
       - name: Run pyright
-        run: uv run pyright --warnings
+        run: uv run --no-sync pyright --warnings
       - name: Verify public types
-        run: uv run pyright --verifytypes duron --ignoreexternal
+        run: uv run --no-sync pyright --verifytypes duron --ignoreexternal
       - name: Run pyrefly
-        run: uv run pyrefly check
+        run: uv run --no-sync pyrefly check

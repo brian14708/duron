@@ -75,12 +75,8 @@ and [documentation](https://brian14708.github.io/duron/) for details.
 From a repository checkout:
 
 ```bash
-uv sync
-uv run pytest
-uv run ruff check
-uv run ruff format --check
-uv run pyright --verifytypes duron --ignoreexternal
-uv run --group docs zensical build
+uv run --locked nox -s check
+uv run --locked --group docs zensical build
 ```
 
-Preview the documentation with `uv run --group docs zensical serve`.
+Preview the documentation with `uv run --locked --group docs zensical serve`.

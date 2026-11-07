@@ -26,10 +26,13 @@ when its connection closes.
 
 ### Durability and retention
 
-The store uses WAL mode, `synchronous=NORMAL`, and a five-second busy timeout.
-SQLite remains consistent after a power loss, but the most recent committed
-transactions may be lost. Cancelling a write's waiter does not guarantee that
-the write was rolled back; retry uncertain operations with their original IDs.
+The store uses WAL mode, `synchronous=FULL`, and a five-second busy timeout.
+Successful commits sync the WAL to durable storage. The runtime's six-second
+write budget excludes waiting for the store's local connection or Python's
+thread pool; a backlog cannot turn an unstarted write into an uncertain outcome. Actual storage
+execution and retries remain bounded by that budget. Cancelling a write's
+waiter does not guarantee that the write was rolled back; retry uncertain
+operations with their original IDs.
 
 Empty databases are initialized automatically. Unsupported schemas are rejected
 without migration or replacement. History is retained after completion; there
@@ -114,8 +117,10 @@ a crash uses the same event ID to avoid duplicate acceptance.
 
 SQLite commits a workflow's final outcome and terminal job state together.
 It also coordinates suspension with input delivery so a message cannot be lost
-while a run suspends. Messages for closed inputs or terminal runs are discarded.
-Processing rejections are logged; they are not returned to the original sender.
+while a run suspends. New messages for closing or closed inputs, terminal runs,
+or runs with cancellation requested raise `PortClosedError` before enqueueing.
+Identical retries remain idempotent. Successful enqueueing does not guarantee
+consumption: a workflow can finish or be cancelled before reading its inbox.
 See [host ports](host.md) for the application-facing delivery contract.
 
 ## ::: duron.storage

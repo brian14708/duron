@@ -8,6 +8,9 @@ on:
       - "examples/**"
       - README.md
       - mkdocs.yaml
+      - pyproject.toml
+      - uv.lock
+      - .github/workflows/docs.yaml
   push:
     branches:
       - main
@@ -42,9 +45,9 @@ jobs:
         with:
           enable-cache: true
       - name: Sync dependencies
-        run: uv sync --locked --group docs
+        run: uv sync --locked --no-dev --group docs
       - name: Build static files
-        run: uv run zensical build
+        run: uv run --no-sync zensical build
 
       - name: Upload static files as artifact
         id: deployment

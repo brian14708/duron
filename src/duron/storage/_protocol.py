@@ -184,7 +184,14 @@ class JobStore(Protocol):
         kind: str,
         port: str,
         payload: bytes,
-    ) -> None: ...
+    ) -> None:
+        """Enqueue input or raise PortClosedError for a closed run or input.
+
+        Identical retries succeed after closure. Closing an already closed
+        input is a no-op. Enqueueing does not guarantee workflow consumption.
+        """
+        ...
+
     async def inbox_pending(
         self, namespace: str, run_id: str
     ) -> Sequence[InboxMessage]: ...

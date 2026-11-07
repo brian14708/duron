@@ -69,10 +69,22 @@ but completion can still win the race. A cancelled run's `result()` raises
 
 ## Close and reopen the scheduler
 
-Closing the scheduler stops local execution and waits for effect cleanup. It
-does not request cancellation of persisted runs. To recover unfinished work,
+Closing the scheduler rejects new submissions, stops starting new effects, and
+allows active effects up to 30 seconds to finish and record their outcomes.
+Call `await scheduler.shutdown(timeout=10)` before leaving the context to change
+this grace period; zero requests immediate shutdown. Cleanup is always awaited,
+even after the deadline. Effects must let their cancellation cleanup finish;
+this grace period is not a hard limit on the full shutdown operation.
+Waiting workflows unload without waiting for `idle_timeout`. Shutdown does not
+request cancellation of persisted runs. To recover unfinished work,
 open the same database with the workflow implementations registered. You do not
 need to submit the runs again.
+
+Call `await scheduler.shutdown(timeout=30)` to close explicitly. It returns the
+IDs of local runs forced to stop when the grace period expired. Concurrent and
+repeated calls share the first shutdown operation and its timeout. Observation,
+input delivery, and cancellation remain available during draining until storage
+closes. An interrupted effect can still block recovery after a forced stop.
 
 During recovery, completed effects return their recorded outcomes. An effect
 call without a recorded outcome blocks the run and is never invoked again.
@@ -84,7 +96,9 @@ Close it before opening another; a second active owner raises `StorageError`.
 Run IDs are unique within the configured `namespace`. Unsupported database
 schemas are rejected without migration or replacement.
 
-Runs execute concurrently without a scheduler concurrency limit. A run waiting
+Runs execute concurrently without a scheduler concurrency limit. The SQLite
+store admits at most 256 completion or effect-port reports at once across runs,
+applying backpressure before their lookups and writes enter the connection queue. A run waiting
 for input or a durable deadline can suspend after 60 idle seconds to free
 resources. Input delivery, cancellation, or the deadline resumes it. Set
 `idle_timeout` to change the grace period. Runs with active effects stay loaded.
