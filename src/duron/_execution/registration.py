@@ -118,7 +118,7 @@ def registration_matches(registration: Registration, effect: Effect[_P, _T]) -> 
         registration.fn is effect.fn
         and registration.name == effect.name
         and registration.signature == effect._wire_signature
-        and registration.ports == effect.ports
+        and registration.ports == effect._port_set._ports
     )
 
 

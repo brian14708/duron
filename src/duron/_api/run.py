@@ -9,14 +9,11 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, overload
 from typing_extensions import Protocol, TypeVar
 
-from duron._api.ports import Input, NoPorts, Output, PortSet
-
 if TYPE_CHECKING:
-    from duron._api.ports import Reader, Sender
+    from duron._api.ports import Input, Output, Reader, Sender
 
 
 _T_co = TypeVar("_T_co", covariant=True)
-_Ports_co = TypeVar("_Ports_co", bound=PortSet, covariant=True, default=NoPorts)
 _V = TypeVar("_V")
 
 __all__ = ()
@@ -56,13 +53,11 @@ class OutputCursor:
             raise ValueError(msg)
 
 
-class Run(Protocol[_T_co, _Ports_co]):
+class Run(Protocol[_T_co]):
     """An observation handle whose lifetime does not own execution."""
 
     @property
     def id(self) -> str: ...
-    @property
-    def port_set(self) -> type[_Ports_co]: ...
     async def status(self) -> RunStatus: ...
     async def result(self) -> _T_co: ...
     async def cancel(self) -> None: ...

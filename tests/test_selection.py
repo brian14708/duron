@@ -52,7 +52,7 @@ async def test_select_preserves_losing_messages_and_replays(tmp_path: Path) -> N
         tmp_path / "select.db", workflows=[flow]
     ) as scheduler:
         run = await scheduler.submit(flow.ref, "selection")
-        _ = assert_type(run, duron.Run[list[int | None], Ports])
+        _ = assert_type(run, duron.Run[list[int | None]])
         await run.port(Ports.left).send(1)
         await run.port(Ports.right).send(2)
         await run.port(Ports.right).close()

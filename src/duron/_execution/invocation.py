@@ -340,14 +340,15 @@ class ExecutionRequest(Generic[_R]):
             for port in self._registration.ports
             if isinstance(port, Output)
         })
-        bindings: dict[_Port, EffectReceiver[object] | EffectEmitter[object]] = {
-            port: cast(
-                "SignalReceiver[object]", bound.arguments[f"_duron_port_{port.name}"]
-            )
-            if isinstance(port, Input)
-            else EffectEmitter(owner, port)
-            for port in self._registration.ports
-        }
+        bindings: dict[_Port, EffectReceiver[object] | EffectEmitter[object]] = {}
+        for port in self._registration.ports:
+            if isinstance(port, Input):
+                bindings[port] = cast(
+                    "SignalReceiver[object]",
+                    bound.arguments[f"_duron_port_{port.name}"],
+                )
+            elif isinstance(port, Output):
+                bindings[port] = EffectEmitter(owner, port)
         parameters = [
             parameter
             for parameter in self._registration.signature.parameters.values()
@@ -483,7 +484,7 @@ class EffectRegistry:
         """
         body = fn.fn
         signature = fn._wire_signature
-        registration = Registration(fn.name, body, signature, fn.ports)
+        registration = Registration(fn.name, body, signature, fn._port_set._ports)
         name = registration.name
         old = self._registrations.get(name)
         if old is not None and (

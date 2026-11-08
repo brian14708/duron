@@ -240,7 +240,7 @@ async def test_replay_uses_names_without_fingerprinting_code(tmp_path: Path) -> 
     async def changed(_ctx: duron.EffectContext, value: int) -> int:
         raise AssertionError(value)
 
-    def define(operation: duron.Effect[..., int]) -> duron.Workflow[..., int, Ports]:
+    def define(operation: duron.Effect[..., int]) -> duron.Workflow[..., int]:
         @duron.workflow(name="named", ports=Ports)
         async def flow(ctx: duron.WorkflowContext, value: int) -> int:
             result = await ctx.call(operation, value)

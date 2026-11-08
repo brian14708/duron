@@ -1,15 +1,17 @@
 """Typed effect callables invoked from workflow code through ``ctx.call``."""
 
 # pyright: reportPrivateUsage=false
+# ruff: file-ignore[private-member-access]
 
 from __future__ import annotations
 
 import inspect
-from typing import TYPE_CHECKING, Any, Concatenate, Generic, NoReturn, cast, overload
-from typing_extensions import ParamSpec, Protocol, TypeVar, override
+from types import GenericAlias
+from typing import TYPE_CHECKING, Concatenate, Generic, NoReturn, cast, overload
+from typing_extensions import ParamSpec, TypeVar, override
 
 from duron._api.context import EffectContext
-from duron._api.ports import Input, _declared_ports
+from duron._api.ports import Input, NoPorts, PortSet, _validate_port_set
 from duron._execution.handles import SignalReceiver, StreamSender, handle_annotation
 from duron._hints import UnspecifiedType
 from duron._introspection import effect_signature
@@ -19,7 +21,6 @@ from duron.errors import InvalidHandleError, WorkflowDefinitionError
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
 
-    from duron._api.ports import PortSet, _Port
     from duron._execution.invocation import Executor
     from duron._hints import TypeHint
 
@@ -37,11 +38,18 @@ class Effect(Generic[_P, _T_co]):
     `duron.EffectContext` protocol.
     """
 
-    __slots__ = ("_executor", "_fn", "_name", "_ports", "_signature", "_wire_signature")
+    __slots__ = (
+        "_executor",
+        "_fn",
+        "_name",
+        "_port_set",
+        "_signature",
+        "_wire_signature",
+    )
 
     def __init__(
         self,
-        fn: Callable[Concatenate[EffectContext, _P], Coroutine[Any, Any, _T_co]],
+        fn: Callable[Concatenate[EffectContext, _P], Coroutine[object, object, _T_co]],
         *,
         name: str | None,
         executor: Executor | None = None,
@@ -53,13 +61,16 @@ class Effect(Generic[_P, _T_co]):
             raise WorkflowDefinitionError(msg)
         signature = effect_signature(fn, context_type=EffectContext)
         self._signature = signature
-        self._ports = _declared_ports(ports)
+        self._port_set = NoPorts if ports is None else ports
+        if not _validate_port_set(self._port_set):
+            msg = "ports must be a PortSet subclass"
+            raise WorkflowDefinitionError(msg)
         parameters = list(signature.parameters.values())
-        for port in self.ports:
+        for port in self._port_set._ports:
             if isinstance(port, Input):
-                annotation: object = cast("Any", SignalReceiver)[port.item_type]
+                annotation = GenericAlias(SignalReceiver, port.item_type)
             else:
-                annotation = cast("Any", StreamSender)[port.item_type]
+                annotation = GenericAlias(StreamSender, port.item_type)
             parameters.append(
                 inspect.Parameter(
                     f"_duron_port_{port.name}",
@@ -93,7 +104,7 @@ class Effect(Generic[_P, _T_co]):
     @property
     def fn(
         self,
-    ) -> Callable[Concatenate[EffectContext, _P], Coroutine[Any, Any, _T_co]]:
+    ) -> Callable[Concatenate[EffectContext, _P], Coroutine[object, object, _T_co]]:
         return self._fn
 
     @property
@@ -110,11 +121,6 @@ class Effect(Generic[_P, _T_co]):
     def executor(self) -> Executor | None:
         """Selected execution environment, if any."""
         return self._executor
-
-    @property
-    def ports(self) -> tuple[_Port, ...]:
-        """The effect's declared ports, in declaration order."""
-        return self._ports
 
     def __call__(self, *_args: _P.args, **_kwargs: _P.kwargs) -> NoReturn:
         msg = f"effect {self.name!r} was called directly; use ctx.call(effect, ...)"
@@ -133,17 +139,9 @@ class Effect(Generic[_P, _T_co]):
         return f"Effect({self.name!r})"
 
 
-class _EffectDecorator(Protocol):
-    def __call__(
-        self,
-        fn: Callable[Concatenate[EffectContext, _P], Coroutine[Any, Any, _T_co]],
-        /,
-    ) -> Effect[_P, _T_co]: ...
-
-
 @overload
 def effect(
-    fn: Callable[Concatenate[EffectContext, _P], Coroutine[Any, Any, _T_co]], /
+    fn: Callable[Concatenate[EffectContext, _P], Coroutine[object, object, _T_co]], /
 ) -> Effect[_P, _T_co]: ...
 @overload
 def effect(
@@ -151,16 +149,25 @@ def effect(
     name: str | None = None,
     executor: Executor | None = None,
     ports: type[PortSet] | None = None,
-) -> _EffectDecorator: ...
+) -> Callable[
+    [Callable[Concatenate[EffectContext, _P], Coroutine[object, object, _T_co]]],
+    Effect[_P, _T_co],
+]: ...
 def effect(
-    fn: Callable[Concatenate[EffectContext, _P], Coroutine[Any, Any, _T_co]]
+    fn: Callable[Concatenate[EffectContext, _P], Coroutine[object, object, _T_co]]
     | None = None,
     /,
     *,
     name: str | None = None,
     executor: Executor | None = None,
     ports: type[PortSet] | None = None,
-) -> Effect[..., _T_co] | _EffectDecorator:
+) -> (
+    Effect[..., _T_co]
+    | Callable[
+        [Callable[Concatenate[EffectContext, _P], Coroutine[object, object, _T_co]]],
+        Effect[_P, _T_co],
+    ]
+):
     """Mark a callable as an effect.
 
     Effects interact with the outside world. Only ``@effect`` callables are
@@ -182,10 +189,12 @@ def effect(
     """
 
     def decorate(
-        inner: Callable[Concatenate[EffectContext, _P], Coroutine[Any, Any, _T_co]],
+        inner: Callable[
+            Concatenate[EffectContext, _P], Coroutine[object, object, _T_co]
+        ],
     ) -> Effect[_P, _T_co]:
         return Effect(inner, name=name, executor=executor, ports=ports)
 
     if fn is not None:
         return decorate(fn)
-    return cast("_EffectDecorator", decorate)
+    return decorate

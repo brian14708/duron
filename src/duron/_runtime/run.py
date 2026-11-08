@@ -1,6 +1,7 @@
 """Implementations of scheduler run handles and output readers."""
 
 # pyright: reportPrivateUsage=false
+# ruff: file-ignore[private-member-access]
 
 from __future__ import annotations
 
@@ -8,7 +9,7 @@ from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING, Generic, overload
 from typing_extensions import Protocol, TypeVar, override
 
-from duron._api.ports import Input, Output, PortSet, _check_port
+from duron._api.ports import Input, Output, _check_port
 from duron._api.run import OutputCursor, RunState, RunStatus
 from duron._execution.errors import decode_error
 from duron._execution.models import canonical_json, digest
@@ -32,7 +33,6 @@ if TYPE_CHECKING:
     from duron.storage._protocol import EventReader
 
 _T = TypeVar("_T")
-_Ports = TypeVar("_Ports", bound=PortSet)
 _V = TypeVar("_V")
 
 
@@ -67,7 +67,7 @@ class RunService(Protocol):
     def outputs(
         self,
         run_id: str,
-        ref: WorkflowRef[..., object, PortSet],
+        ref: WorkflowRef[..., object],
         port: Output[_V],
         after: OutputCursor | None,
         prefetch: int,
@@ -75,11 +75,11 @@ class RunService(Protocol):
     ) -> PortReader[_V]: ...
 
 
-class RunHandle(Generic[_T, _Ports]):
+class RunHandle(Generic[_T]):
     def __init__(
         self,
         backend: RunService,
-        reference: WorkflowRef[..., _T, _Ports],
+        reference: WorkflowRef[..., _T],
         run_id: str,
         seed: str,
     ) -> None:
@@ -87,10 +87,6 @@ class RunHandle(Generic[_T, _Ports]):
         self.reference = reference
         self.id = run_id
         self.seed = seed
-
-    @property
-    def port_set(self) -> type[_Ports]:
-        return self.reference.port_set
 
     async def status(self) -> RunStatus:
         state, _outcome, error, _kind = await self.backend.observe(self.id)
@@ -122,14 +118,14 @@ class RunHandle(Generic[_T, _Ports]):
     @overload
     def port(self, declaration: Output[_V], /) -> Reader[_V]: ...
     def port(self, declaration: Input[_V] | Output[_V], /) -> Sender[_V] | Reader[_V]:
-        _check_port(declaration, self.reference.ports, self.reference.name)
+        _check_port(declaration, self.reference._port_set._ports, self.reference.name)
         if isinstance(declaration, Input):
             return _Input(self, declaration)
         return _Output(self, declaration)
 
 
-class _Input(Generic[_T, _Ports, _V]):
-    def __init__(self, run: RunHandle[_T, _Ports], port: Input[_V]) -> None:
+class _Input(Generic[_T, _V]):
+    def __init__(self, run: RunHandle[_T], port: Input[_V]) -> None:
         self.run, self.port = run, port
 
     async def send(self, value: _V, /, *, idempotency_key: str | None = None) -> None:
@@ -146,8 +142,8 @@ class _Input(Generic[_T, _Ports, _V]):
         await self.run.backend.deliver(self.run.id, "close", self.port.name, b"null")
 
 
-class _Output(Generic[_T, _Ports, _V]):
-    def __init__(self, run: RunHandle[_T, _Ports], port: Output[_V]) -> None:
+class _Output(Generic[_T, _V]):
+    def __init__(self, run: RunHandle[_T], port: Output[_V]) -> None:
         self.run, self.port = run, port
 
     def reader(

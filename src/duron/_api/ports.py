@@ -5,16 +5,26 @@
 
 from __future__ import annotations
 
+import inspect
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, ClassVar, Generic, Self, TypeAlias, cast, get_args
+from typing import (
+    TYPE_CHECKING,
+    ClassVar,
+    Generic,
+    Self,
+    TypeAlias,
+    TypeGuard,
+    cast,
+    get_args,
+)
 from typing_extensions import Protocol, TypeVar, override
 
 from duron._execution.validation import validate_schema
 from duron.errors import WorkflowDefinitionError
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Collection
+    from collections.abc import AsyncIterator, Container
     from contextlib import AbstractAsyncContextManager
 
     from duron._api.run import OutputCursor
@@ -24,14 +34,15 @@ _T = TypeVar("_T")
 _T_co = TypeVar("_T_co", covariant=True)
 _T_contra = TypeVar("_T_contra", contravariant=True)
 
-__all__ = ("_check_port", "_declared_ports", "_stream_name_for_port", "_utc_from_us")
+__all__ = ("_check_port", "_stream_name_for_port", "_utc_from_us", "_validate_port_set")
 
 
 class _NamedPort:
     kind: str = "port"
     __orig_class__: object
     _name: str
-    __slots__: tuple[str, ...] = ("__orig_class__", "_name")
+    _qualified_name: str
+    __slots__: tuple[str, ...] = ("__orig_class__", "_name", "_qualified_name")
 
     @override
     def __setattr__(self, name: str, value: object) -> None:
@@ -55,9 +66,12 @@ class _NamedPort:
 
     @override
     def __repr__(self) -> str:
-        return f"{type(self).__name__}({getattr(self, '_name', None)!r})"
+        qualified_name = getattr(self, "_qualified_name", None)
+        if qualified_name is None:
+            return f"{type(self).__name__}()"
+        return f"{type(self).__name__}({qualified_name})"
 
-    def _bind(self, name: str) -> Self:
+    def _bind(self, owner: type[PortSet], name: str) -> Self:
         """Create an immutable named copy of this declaration.
 
         Returns:
@@ -68,6 +82,7 @@ class _NamedPort:
         if hasattr(self, "__orig_class__"):
             bound.__orig_class__ = self.__orig_class__
         bound._name = name
+        bound._qualified_name = f"{owner.__module__}.{owner.__qualname__}.{name}"
         return bound
 
 
@@ -79,30 +94,32 @@ class _ItemPort(_NamedPort, Generic[_T_co]):
         return cast("TypeHint[_T_co]", _declared_type(self, 0))
 
 
-class Input(_ItemPort[_T_co]):
+class Input(_ItemPort[_T]):
     """An input queue consumed by its workflow or effect."""
 
     kind = "input"
     __slots__ = ()
 
 
-class Output(_ItemPort[_T_co]):
+class Output(_ItemPort[_T]):
     """An independently readable durable event log."""
 
     kind = "output"
     __slots__ = ()
 
 
-_Port: TypeAlias = Input[object] | Output[object]
+# Collections need only read immutable metadata; concrete declarations retain
+# invariant payload types for binding both reading and writing capabilities.
+_Port: TypeAlias = _ItemPort[object]
 
 
 class _PortSetMeta(type):
     @override
     def __setattr__(cls, name: str, value: object) -> None:
-        if "__ports__" in vars(cls) and (
-            name == "__ports__"
+        if "_ports" in vars(cls) and (
+            name == "_ports"
             or isinstance(value, _NamedPort)
-            or any(port.name == name for port in cast("type[PortSet]", cls).__ports__)
+            or any(port.name == name for port in cast("type[PortSet]", cls)._ports)
         ):
             msg = "port sets are immutable after declaration"
             raise WorkflowDefinitionError(msg)
@@ -110,8 +127,8 @@ class _PortSetMeta(type):
 
     @override
     def __delattr__(cls, name: str) -> None:
-        if name == "__ports__" or any(
-            port.name == name for port in cast("type[PortSet]", cls).__ports__
+        if name == "_ports" or any(
+            port.name == name for port in cast("type[PortSet]", cls)._ports
         ):
             msg = "port sets are immutable after declaration"
             raise WorkflowDefinitionError(msg)
@@ -121,16 +138,33 @@ class _PortSetMeta(type):
 class PortSet(metaclass=_PortSetMeta):
     """Declare named ports once as class attributes, without instantiation."""
 
-    __ports__: ClassVar[tuple[_Port, ...]] = ()
+    _ports: ClassVar[tuple[_Port, ...]] = ()
+
+    def __new__(cls) -> Self:
+        msg = (
+            f"{cls.__qualname__} is a port declaration; "
+            "use the class without instantiation"
+        )
+        raise WorkflowDefinitionError(msg)
 
     @override
     def __init_subclass__(cls) -> None:
         super().__init_subclass__()
+        if "_ports" in vars(cls):
+            msg = "_ports is a reserved PortSet attribute"
+            raise WorkflowDefinitionError(msg)
+        for name in inspect.get_annotations(cls):
+            if not name.startswith("_") and name not in vars(cls):
+                msg = (
+                    f"{cls.__qualname__}.{name} needs a declaration value; "
+                    "use Input[T]() or Output[T]()"
+                )
+                raise WorkflowDefinitionError(msg)
         ports: dict[str, _Port] = {}
         for base in cls.__bases__:
             if not issubclass(base, PortSet):
                 continue
-            for port in base.__ports__:
+            for port in base._ports:
                 if port.name in ports and ports[port.name] is not port:
                     msg = f"ambiguous inherited port {port.name!r}"
                     raise WorkflowDefinitionError(msg)
@@ -144,21 +178,30 @@ class PortSet(metaclass=_PortSetMeta):
             if name.startswith("_"):
                 msg = "ports need public names"
                 raise WorkflowDefinitionError(msg)
-            bound = cast("_Port", value)._bind(name)
+            bound = cast("_Port", value)._bind(cls, name)
+            try:
+                validate_schema(bound.item_type)
+            except TypeError as error:
+                msg = (
+                    f"{bound!r} requires a concrete supported payload type; "
+                    "use Input[T]() or Output[T]()"
+                )
+                raise WorkflowDefinitionError(msg) from error
             setattr(cls, name, bound)
-            validate_schema(bound.item_type)
             ports[name] = bound
-        cls.__ports__ = tuple(ports.values())
+        for port in ports.values():
+            if inspect.getattr_static(cls, port.name) is not port:
+                msg = f"inherited port {port!r} is shadowed in {cls.__qualname__}"
+                raise WorkflowDefinitionError(msg)
+        cls._ports = tuple(ports.values())
 
 
 class NoPorts(PortSet):
     """The port contract for ordinary argument/result workflows."""
 
 
-def _declared_ports(port_set: type[PortSet] | None) -> tuple[_Port, ...]:
-    if port_set is None:
-        return ()
-    return port_set.__ports__
+def _validate_port_set(port_set: object) -> TypeGuard[type[PortSet]]:
+    return isinstance(port_set, type) and issubclass(port_set, PortSet)
 
 
 class _InputOwner(Protocol):
@@ -251,7 +294,7 @@ def _stream_name_for_port(port: _NamedPort) -> str:
     return f"__{port.kind}__:{port.name}"
 
 
-def _check_port(port: _Port, declared: Collection[_Port], workflow_name: str) -> None:
+def _check_port(port: _Port, declared: Container[_Port], workflow_name: str) -> None:
     if port not in declared:
         msg = f"{workflow_name!r} used undeclared port {port!r}"
         raise WorkflowDefinitionError(msg)

@@ -114,13 +114,13 @@ class WorkflowContextImpl:
     def _check_port(self, port: _Port) -> None:
         _check_port(port, self._ports, self._workflow_name)
 
-    def _check_input(self, port: Input[object]) -> None:
+    def _check_input(self, port: Input[_T]) -> None:
         self._check_port(port)
         if port.name in self._interrupts:
             msg = f"input port {port.name!r} already has an interruptible consumer"
             raise WorkflowDefinitionError(msg)
 
-    async def _output_stream(self, port: Output[object]) -> str:
+    async def _output_stream(self, port: Output[_T]) -> str:
         """Create each output stream once, sharing creation across callers.
 
         Returns:
@@ -228,7 +228,7 @@ class WorkflowContextImpl:
     async def call(
         self, effect: Effect[_P, _T], /, *args: _P.args, **kwargs: _P.kwargs
     ) -> _T:
-        if effect.ports:
+        if effect._port_set._ports:
             async with self.start(effect, *args, **kwargs) as run:
                 return await run
         _reject_reserved(kwargs)
@@ -408,7 +408,7 @@ class WorkflowContextImpl:
             pending = self._pending[port.name] = deque()
         return cast("deque[_T]", pending)
 
-    def _input_lock(self, port: Input[object]) -> asyncio.Lock:
+    def _input_lock(self, port: Input[_T]) -> asyncio.Lock:
         lock = self._input_locks.get(port.name)
         if lock is None:
             lock = self._input_locks[port.name] = asyncio.Lock()

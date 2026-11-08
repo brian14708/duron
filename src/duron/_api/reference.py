@@ -1,17 +1,18 @@
 """Executable-free, typed workflow contracts."""
 
 # pyright: reportPrivateUsage=false
+# ruff: file-ignore[private-member-access]
 
 from __future__ import annotations
 
 import inspect
 import json
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Concatenate, Generic, cast, overload
+from typing import TYPE_CHECKING, Concatenate, Generic, cast
 from typing_extensions import ParamSpec, TypeVar
 
 from duron._api.context import WorkflowContext
-from duron._api.ports import NoPorts, PortSet, _declared_ports
+from duron._api.ports import NoPorts, PortSet, _validate_port_set
 from duron._execution.models import canonical_json
 from duron._execution.registration import schema_id
 from duron._execution.validation import checked
@@ -22,18 +23,15 @@ from duron.errors import WorkflowDefinitionError
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
 
-    from duron._api.ports import _Port
     from duron._hints import JSONValue, TypeHint
     from duron.codec import Codec
 
 _P = ParamSpec("_P")
 _T_co = TypeVar("_T_co", covariant=True)
-_Ports_co = TypeVar("_Ports_co", bound=PortSet, covariant=True, default=NoPorts)
-_DeclaredPorts = TypeVar("_DeclaredPorts", bound=PortSet)
 
 
 @dataclass(frozen=True, slots=True)
-class WorkflowRef(Generic[_P, _T_co, _Ports_co]):
+class WorkflowRef(Generic[_P, _T_co]):
     """A contract without an executable function or an import instruction.
 
     Use ``workflow.ref`` or decorate a shared contract with ``workflow_ref``.
@@ -42,9 +40,12 @@ class WorkflowRef(Generic[_P, _T_co, _Ports_co]):
     name: str
     signature: inspect.Signature
     codec: Codec
-    port_set: type[_Ports_co]
+    _port_set: type[PortSet]
 
     def __post_init__(self) -> None:
+        if not _validate_port_set(self._port_set):
+            msg = "ports must be a PortSet subclass"
+            raise WorkflowDefinitionError(msg)
         object.__setattr__(self, "codec", checked(self.codec))
         if not self.name:
             msg = "workflow name must be nonempty"
@@ -54,10 +55,6 @@ class WorkflowRef(Generic[_P, _T_co, _Ports_co]):
                 msg = "variadic workflow parameters are not supported"
                 raise WorkflowDefinitionError(msg)
         _ = self._identity
-
-    @property
-    def ports(self) -> tuple[_Port, ...]:
-        return _declared_ports(self.port_set)
 
     @property
     def result_type(self) -> TypeHint[_T_co]:
@@ -84,7 +81,7 @@ class WorkflowRef(Generic[_P, _T_co, _Ports_co]):
                 "direction": port.kind,
                 "schema": schema_id(port.item_type),
             }
-            for port in self.ports
+            for port in self._port_set._ports
         ]
         return canonical_json({
             "name": self.name,
@@ -118,25 +115,11 @@ class WorkflowRef(Generic[_P, _T_co, _Ports_co]):
         return args, kwargs
 
 
-@overload
-def workflow_ref(
-    *, name: str, codec: Codec = DefaultCodec, ports: type[_DeclaredPorts]
-) -> Callable[
-    [Callable[Concatenate[WorkflowContext, _P], Coroutine[Any, Any, _T_co]]],
-    WorkflowRef[_P, _T_co, _DeclaredPorts],
-]: ...
-@overload
-def workflow_ref(
-    *, name: str, codec: Codec = DefaultCodec
-) -> Callable[
-    [Callable[Concatenate[WorkflowContext, _P], Coroutine[Any, Any, _T_co]]],
-    WorkflowRef[_P, _T_co, NoPorts],
-]: ...
 def workflow_ref(
     *, name: str, codec: Codec = DefaultCodec, ports: type[PortSet] = NoPorts
 ) -> Callable[
-    [Callable[Concatenate[WorkflowContext, _P], Coroutine[Any, Any, _T_co]]],
-    WorkflowRef[_P, _T_co, PortSet],
+    [Callable[Concatenate[WorkflowContext, _P], Coroutine[object, object, _T_co]]],
+    WorkflowRef[_P, _T_co],
 ]:
     """Describe a workflow using an annotated async contract stub.
 
@@ -149,8 +132,10 @@ def workflow_ref(
     """
 
     def decorate(
-        fn: Callable[Concatenate[WorkflowContext, _P], Coroutine[Any, Any, _T_co]],
-    ) -> WorkflowRef[_P, _T_co, PortSet]:
+        fn: Callable[
+            Concatenate[WorkflowContext, _P], Coroutine[object, object, _T_co]
+        ],
+    ) -> WorkflowRef[_P, _T_co]:
         return WorkflowRef(
             name,
             effect_signature(fn, context_type=WorkflowContext, context_name="workflow"),

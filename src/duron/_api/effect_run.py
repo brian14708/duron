@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, overload
+from typing import TYPE_CHECKING, overload
 from typing_extensions import Protocol, TypeVar
 
 if TYPE_CHECKING:
@@ -29,4 +29,4 @@ class EffectRun(Protocol[_T_co]):
         exc: BaseException | None,
         traceback: TracebackType | None,
     ) -> None: ...
-    def __await__(self) -> Generator[Any, None, _T_co]: ...
+    def __await__(self) -> Generator[object, None, _T_co]: ...

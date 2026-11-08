@@ -62,9 +62,10 @@ outcome after the grace period block recovery.
 
 ## Workflows and references
 
-`Workflow[P, T, Ports]`, `WorkflowRef[P, T, Ports]`, and `Run[T, Ports]` preserve
-argument, result, and port types; `Ports` defaults to `NoPorts`. Declare shared
-references with `workflow_ref` on annotated async contract stubs.
+`Workflow[P, T]`, `WorkflowRef[P, T]`, and `Effect[P, T]` preserve argument and
+result types. `Run[T]` and `EffectRun[T]` preserve result types. Port lookups
+infer payload types from their declarations, as in `run.port(Ports.commands)`.
+Declare shared references with `workflow_ref` on annotated async contract stubs.
 
 Pass executable workflows directly for embedded use. References carry workflow
 contracts without executable code. Register implementations with `workflows=[...]`
@@ -91,6 +92,12 @@ port names; the bound declarations are immutable.
 Inherited ports retain their declarations and cannot be overridden, replaced,
 or deleted. Multiple inheritance rejects distinct declarations with the same name.
 Omit `ports` for an operation without ports.
+
+Use `Ports` directly; port sets cannot be instantiated. Each port requires a
+declaration value with an explicit payload type, such as `Input[int]()`. An
+annotation alone does not declare a port. Invalid declarations raise
+`WorkflowDefinitionError` when the class is defined, including inherited ports
+shadowed by mixins.
 
 | Declaration | Workflow lookup | Effect lookup | Caller lookup |
 | --- | --- | --- | --- |

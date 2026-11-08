@@ -228,9 +228,9 @@ async def test_sqlite_scheduler_blocks_interrupted_effect_on_reopen(
     async def flow(ctx: duron.WorkflowContext, value: int) -> int:
         return value + await ctx.call(wait)
 
-    async def submit(scheduler: duron.Scheduler) -> duron.Run[int, Ports]:
+    async def submit(scheduler: duron.Scheduler) -> duron.Run[int]:
         run = await scheduler.submit(flow, "recover", 1)
-        assert_type(run, duron.Run[int, Ports])
+        assert_type(run, duron.Run[int])
         assert_type(run.port(Ports.commands), duron.Sender[int])
         return run
 
@@ -794,7 +794,7 @@ async def test_submission_identity_observers_and_terminal_results(
     async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
         values = [2, 3]
         run = await scheduler.submit(flow, "same", values)
-        assert_type(run, duron.Run[int, duron.NoPorts])
+        assert_type(run, duron.Run[int])
         values.append(100)
         retry = await scheduler.submit(flow, "same", [2, 3], increment=1)
         with pytest.raises(SubmissionConflictError):
@@ -834,7 +834,7 @@ async def test_input_acceptance_recovery_and_output_reconnect(tmp_path: Path) ->
     path = tmp_path / "ports.db"
     async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
         run = await scheduler.submit(flow.ref, "ports")
-        assert_type(run, duron.Run[int, Ports])
+        assert_type(run, duron.Run[int])
         with pytest.raises(WorkflowDefinitionError, match="undeclared"):
             run.port(Foreign.events)
         sender = run.port(Ports.commands)

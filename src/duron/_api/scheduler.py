@@ -6,8 +6,6 @@ from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Self
 from typing_extensions import ParamSpec, TypeVar
 
-from duron._api.ports import NoPorts, PortSet
-
 if TYPE_CHECKING:
     from types import TracebackType
 
@@ -17,7 +15,6 @@ if TYPE_CHECKING:
 
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
-_Ports = TypeVar("_Ports", bound=PortSet, default=NoPorts)
 
 
 class Scheduler(ABC):
@@ -52,20 +49,17 @@ class Scheduler(ABC):
     @abstractmethod
     async def submit(
         self,
-        workflow: Workflow[_P, _T, _Ports] | WorkflowRef[_P, _T, _Ports],
+        workflow: Workflow[_P, _T] | WorkflowRef[_P, _T],
         run_id: str,
         /,
         *args: _P.args,
         **kwargs: _P.kwargs,
-    ) -> Run[_T, _Ports]: ...
+    ) -> Run[_T]: ...
 
     @abstractmethod
     async def open(
-        self,
-        workflow: Workflow[_P, _T, _Ports] | WorkflowRef[_P, _T, _Ports],
-        run_id: str,
-        /,
-    ) -> Run[_T, _Ports]: ...
+        self, workflow: Workflow[_P, _T] | WorkflowRef[_P, _T], run_id: str, /
+    ) -> Run[_T]: ...
 
 
 __all__ = ("Scheduler",)

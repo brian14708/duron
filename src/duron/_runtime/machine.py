@@ -66,7 +66,6 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Coroutine, Iterable
     from types import TracebackType
 
-    from duron._api.ports import PortSet
     from duron._api.workflow import Workflow
     from duron._hints import JSONValue, TypeHint
     from duron._history.entries import (
@@ -118,7 +117,7 @@ class RunMachine(Generic[_T]):
         "workflow",
     )
 
-    workflow: Workflow[..., _T, PortSet]
+    workflow: Workflow[..., _T]
     ingress: asyncio.Lock
 
     def __init__(
@@ -128,7 +127,7 @@ class RunMachine(Generic[_T]):
         run_id: str,
         token: ClaimToken,
         init: Callable[[], InitParams],
-        fn: Workflow[..., _T, PortSet],
+        fn: Workflow[..., _T],
         batch_limits: BatchLimits,
         executor: EffectRegistry,
     ) -> None:
@@ -212,7 +211,7 @@ class RunMachine(Generic[_T]):
     @staticmethod
     async def load(
         store: EventStore,
-        workflow: Workflow[..., _R, PortSet],
+        workflow: Workflow[..., _R],
         run_id: str,
         inputs: bytes,
         *,
@@ -1260,7 +1259,7 @@ class RunMachine(Generic[_T]):
 
 async def _prelude_fn(
     init: Callable[[], InitParams],
-    fn: Workflow[..., _T, PortSet],
+    fn: Workflow[..., _T],
     executor: EffectRegistry,
     backend: EventStore,
     run_id: str,
@@ -1285,7 +1284,9 @@ async def _prelude_fn(
 
     _ = ready()
     return await fn._fn(
-        WorkflowContextImpl(ctx, codec, workflow_name=fn.name, ports=fn.ports),
+        WorkflowContextImpl(
+            ctx, codec, workflow_name=fn.name, ports=fn.ref._port_set._ports
+        ),
         *bound.args,
         **bound.kwargs,
     )

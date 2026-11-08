@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Self, cast
 from typing_extensions import ParamSpec, TypeVar, override
 
-from duron._api.ports import Input, NoPorts, PortSet
+from duron._api.ports import Input
 from duron._api.run import Run, RunState
 from duron._api.scheduler import Scheduler
 from duron._api.workflow import Workflow
@@ -65,7 +65,6 @@ if TYPE_CHECKING:
 _MAX_ATTEMPTS = 3
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
-_Ports = TypeVar("_Ports", bound=PortSet, default=NoPorts)
 _V = TypeVar("_V")
 
 
@@ -88,7 +87,7 @@ class SQLiteScheduler(Scheduler):
         self,
         path: str | Path,
         *,
-        workflows: Collection[Workflow[..., object, PortSet]] = (),
+        workflows: Collection[Workflow[..., object]] = (),
         namespace: str = "default",
         idle_timeout: float = 60.0,
     ) -> None:
@@ -99,7 +98,7 @@ class SQLiteScheduler(Scheduler):
         self._path = path
         self._workflows = tuple(workflows)
         self._storage: SQLiteStore | None = None
-        self._registry: dict[str, Workflow[..., object, PortSet]] = {}
+        self._registry: dict[str, Workflow[..., object]] = {}
         for workflow in self._workflows:
             key = workflow.name
             previous = self._registry.get(key)
@@ -252,12 +251,12 @@ class SQLiteScheduler(Scheduler):
     @override
     async def submit(
         self,
-        workflow: Workflow[_P, _T, _Ports] | WorkflowRef[_P, _T, _Ports],
+        workflow: Workflow[_P, _T] | WorkflowRef[_P, _T],
         run_id: str,
         /,
         *args: _P.args,
         **kwargs: _P.kwargs,
-    ) -> Run[_T, _Ports]:
+    ) -> Run[_T]:
         async with self._submission_lock:
             self._check_running()
             if not self._accepting:
@@ -279,11 +278,8 @@ class SQLiteScheduler(Scheduler):
 
     @override
     async def open(
-        self,
-        workflow: Workflow[_P, _T, _Ports] | WorkflowRef[_P, _T, _Ports],
-        run_id: str,
-        /,
-    ) -> Run[_T, _Ports]:
+        self, workflow: Workflow[_P, _T] | WorkflowRef[_P, _T], run_id: str, /
+    ) -> Run[_T]:
         self._check_running()
         ref = workflow.ref if isinstance(workflow, Workflow) else workflow
         key = ref.name
@@ -342,7 +338,7 @@ class SQLiteScheduler(Scheduler):
     def outputs(
         self,
         run_id: str,
-        ref: WorkflowRef[..., object, PortSet],
+        ref: WorkflowRef[..., object],
         port: Output[_V],
         after: OutputCursor | None,
         prefetch: int,
@@ -471,7 +467,7 @@ class SQLiteScheduler(Scheduler):
                     port = next(
                         (
                             port
-                            for port in execution.workflow.ports
+                            for port in execution.workflow.ref._port_set._ports
                             if port.name == delivery.port
                         ),
                         None,
@@ -556,7 +552,7 @@ class SQLiteScheduler(Scheduler):
     async def _execute(
         self,
         job: ScheduledRun,
-        workflow: Workflow[..., object, PortSet] | None,
+        workflow: Workflow[..., object] | None,
         cancelled: asyncio.Event,
     ) -> None:
         try:

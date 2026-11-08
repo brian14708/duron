@@ -14,7 +14,7 @@ class Ports(duron.PortSet):
     finish = duron.Input[bool]()
 
 
-def define_grouped_workflow() -> duron.Workflow[..., int, Ports]:
+def define_grouped_workflow() -> duron.Workflow[..., int]:
     # Deferred annotations must retain names from the definition's own scope.
     class Payload(TypedDict):
         value: int

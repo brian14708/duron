@@ -20,7 +20,6 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
     from pathlib import Path
 
-    from duron._api.ports import PortSet
     from duron._api.workflow import Workflow
     from duron.codec import JSONValue, TypeHint
     from duron.storage import EventStore
@@ -28,7 +27,6 @@ if TYPE_CHECKING:
 
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
-_Ports = TypeVar("_Ports", bound="PortSet")
 
 
 class IntegerCodec:
@@ -46,7 +44,7 @@ class IntegerCodec:
         return cast("_T", int(encoded.removeprefix("integer:")))
 
 
-async def wait_suspended(run: Run[_T, _Ports]) -> None:
+async def wait_suspended(run: Run[_T]) -> None:
     async with asyncio.timeout(3):
         while (await run.status()).state is not RunState.SUSPENDED:  # ruff: ignore[async-busy-wait]  # Public status polling.
             await asyncio.sleep(0.002)
@@ -69,7 +67,7 @@ async def _no_deliveries(_execution: RunMachine[_T]) -> None:
 
 
 async def execute(
-    workflow: Workflow[_P, _T, _Ports],
+    workflow: Workflow[_P, _T],
     store: EventStore,
     run_id: str,
     *args: _P.args,

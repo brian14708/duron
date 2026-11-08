@@ -37,6 +37,10 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+Port sets are declarations used as classes; do not instantiate `Ports`.
+Write each payload type in the constructor, as in `Input[str]()`. Attribute
+names identify persisted ports, so renaming a port changes its durable contract.
+
 ## Send and close inputs
 
 Input `send()` and `close()` return after durable enqueueing; they do not wait

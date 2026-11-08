@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import inspect
-from typing import TYPE_CHECKING, Any, Concatenate, Generic, overload
+from typing import TYPE_CHECKING, Concatenate, Generic, overload
 from typing_extensions import ParamSpec, TypeVar, override
 
 from duron._api.context import WorkflowContext
@@ -20,30 +20,30 @@ from duron.errors import WorkflowDefinitionError
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
 
-    from duron._api.ports import _Port
     from duron.codec import Codec
 
 
 _T_co = TypeVar("_T_co", covariant=True, default=object)
 _P = ParamSpec("_P", default=...)
-_Ports_co = TypeVar("_Ports_co", bound=PortSet, covariant=True, default=NoPorts)
 
 
-class Workflow(Generic[_P, _T_co, _Ports_co]):
+class Workflow(Generic[_P, _T_co]):
     """A durable orchestration definition produced by `workflow`."""
 
     __slots__ = ("_fn", "_ref")
 
     def __init__(
         self,
-        fn: Callable[Concatenate[WorkflowContext, _P], Coroutine[Any, Any, _T_co]],
-        ref: WorkflowRef[_P, _T_co, _Ports_co],
+        fn: Callable[
+            Concatenate[WorkflowContext, _P], Coroutine[object, object, _T_co]
+        ],
+        ref: WorkflowRef[_P, _T_co],
     ) -> None:
         self._fn = fn
         self._ref = ref
 
     @property
-    def ref(self) -> WorkflowRef[_P, _T_co, _Ports_co]:
+    def ref(self) -> WorkflowRef[_P, _T_co]:
         return self._ref
 
     @property
@@ -56,11 +56,6 @@ class Workflow(Generic[_P, _T_co, _Ports_co]):
         """Codec selected when the workflow was defined."""
         return self._ref.codec
 
-    @property
-    def ports(self) -> tuple[_Port, ...]:
-        """The workflow's host-facing I/O declarations, in declaration order."""
-        return self._ref.ports
-
     @override
     def __repr__(self) -> str:
         return f"Workflow(name={self.name!r})"
@@ -68,24 +63,20 @@ class Workflow(Generic[_P, _T_co, _Ports_co]):
 
 @overload
 def workflow(
-    fn: Callable[Concatenate[WorkflowContext, _P], Coroutine[Any, Any, _T_co]], /
+    fn: Callable[Concatenate[WorkflowContext, _P], Coroutine[object, object, _T_co]], /
 ) -> Workflow[_P, _T_co]: ...
 @overload
 def workflow(
-    *, name: str | None = None, codec: Codec | None = None, ports: type[_Ports_co]
+    *,
+    name: str | None = None,
+    codec: Codec | None = None,
+    ports: type[PortSet] | None = None,
 ) -> Callable[
-    [Callable[Concatenate[WorkflowContext, _P], Coroutine[Any, Any, _T_co]]],
-    Workflow[_P, _T_co, _Ports_co],
-]: ...
-@overload
-def workflow(
-    *, name: str | None = None, codec: Codec | None = None, ports: None = None
-) -> Callable[
-    [Callable[Concatenate[WorkflowContext, _P], Coroutine[Any, Any, _T_co]]],
-    Workflow[_P, _T_co, NoPorts],
+    [Callable[Concatenate[WorkflowContext, _P], Coroutine[object, object, _T_co]]],
+    Workflow[_P, _T_co],
 ]: ...
 def workflow(
-    fn: Callable[Concatenate[WorkflowContext, _P], Coroutine[Any, Any, _T_co]]
+    fn: Callable[Concatenate[WorkflowContext, _P], Coroutine[object, object, _T_co]]
     | None = None,
     /,
     *,
@@ -93,10 +84,10 @@ def workflow(
     codec: Codec | None = None,
     ports: type[PortSet] | None = None,
 ) -> (
-    Workflow[..., _T_co, PortSet]
+    Workflow[..., _T_co]
     | Callable[
-        [Callable[Concatenate[WorkflowContext, _P], Coroutine[Any, Any, _T_co]]],
-        Workflow[_P, _T_co, PortSet],
+        [Callable[Concatenate[WorkflowContext, _P], Coroutine[object, object, _T_co]]],
+        Workflow[_P, _T_co],
     ]
 ):
     """Mark an async function as a durable workflow.
@@ -123,11 +114,16 @@ def workflow(
     """
 
     def decorate(
-        user_fn: Callable[Concatenate[WorkflowContext, _P], Coroutine[Any, Any, _T_co]],
-    ) -> Workflow[_P, _T_co, PortSet]:
+        user_fn: Callable[
+            Concatenate[WorkflowContext, _P], Coroutine[object, object, _T_co]
+        ],
+    ) -> Workflow[_P, _T_co]:
         selected_codec = codec if codec is not None else DefaultCodec
         return _define_workflow(
-            user_fn, name=name, codec=selected_codec, ports=ports or NoPorts
+            user_fn,
+            name=name,
+            codec=selected_codec,
+            ports=NoPorts if ports is None else ports,
         )
 
     if fn is not None:
@@ -136,12 +132,14 @@ def workflow(
 
 
 def _define_workflow(
-    user_fn: Callable[Concatenate[WorkflowContext, _P], Coroutine[Any, Any, _T_co]],
+    user_fn: Callable[
+        Concatenate[WorkflowContext, _P], Coroutine[object, object, _T_co]
+    ],
     *,
     name: str | None,
     codec: Codec,
-    ports: type[_Ports_co],
-) -> Workflow[_P, _T_co, _Ports_co]:
+    ports: type[PortSet],
+) -> Workflow[_P, _T_co]:
     codec = checked(codec)
     if not inspect.iscoroutinefunction(user_fn):
         msg = "A workflow function must be defined with 'async def'"
@@ -149,7 +147,7 @@ def _define_workflow(
     signature = effect_signature(
         user_fn, context_type=WorkflowContext, context_name="workflow"
     )
-    workflow_reference: WorkflowRef[_P, _T_co, _Ports_co] = WorkflowRef(
+    workflow_reference: WorkflowRef[_P, _T_co] = WorkflowRef(
         ref_of(user_fn, name=name)["name"], signature, codec, ports
     )
     return Workflow(user_fn, workflow_reference)

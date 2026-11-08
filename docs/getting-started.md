@@ -130,8 +130,8 @@ named inputs and awaitables while preserving losing input messages.
 
 ## Workflow references and contracts
 
-`Workflow[P, T, Ports]` contains executable code; `workflow.ref` is an
-executable-free `WorkflowRef[P, T, Ports]`. Producers can declare shared
+`Workflow[P, T]` contains executable code; `workflow.ref` is an
+executable-free `WorkflowRef[P, T]`. Producers can declare shared
 references with `@duron.workflow_ref(name=..., ports=...)` on an
 annotated contract stub. The stub body is discarded. The scheduler must have an
 implementation registered to execute the run; references never trigger automatic

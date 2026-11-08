@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Generic, cast, overload
+from typing import TYPE_CHECKING, Generic, cast, overload
 from typing_extensions import TypeVar
 
 from duron._api.ports import Input, Output, PortReader, _check_port
@@ -57,7 +57,7 @@ class _EffectRun(Generic[_T]):
     def port(self, declaration: Output[_V], /) -> Reader[_V]: ...
     def port(self, declaration: Input[_V] | Output[_V], /) -> Sender[_V] | Reader[_V]:
         self._check()
-        _check_port(declaration, self._effect.ports, self._effect.name)
+        _check_port(declaration, self._effect._port_set._ports, self._effect.name)
         endpoint = self._bindings.get(declaration)
         if endpoint is None:
             msg = "effect run ports are available only after entering its scope"
@@ -78,7 +78,7 @@ class _EffectRun(Generic[_T]):
         bindings: dict[_Port, object] = {}
         handles: dict[str, object] = {}
         try:
-            for port in self._effect.ports:
+            for port in self._effect._port_set._ports:
                 if isinstance(port, Input):
                     commands = await self._stack.enter_async_context(
                         self._context._open_commands(port.item_type)
@@ -119,7 +119,7 @@ class _EffectRun(Generic[_T]):
         else:
             return self
 
-    def __await__(self) -> Generator[Any, None, _T]:
+    def __await__(self) -> Generator[object, None, _T]:
         return self._result().__await__()
 
     async def _result(self) -> _T:
