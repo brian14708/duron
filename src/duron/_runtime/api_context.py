@@ -32,9 +32,9 @@ from duron._runtime.effect_run import _EffectRun
 from duron.errors import Interrupted, PortClosedError, WorkflowDefinitionError
 
 if TYPE_CHECKING:
-    import random
     from collections.abc import AsyncGenerator, Awaitable
     from datetime import datetime
+    from random import Random
 
     from duron._api.effect import Effect
     from duron._api.effect_run import EffectRun
@@ -261,7 +261,7 @@ class WorkflowContextImpl:
     async def now(self) -> datetime:
         return _utc_from_us(await self._ctx.time_us())
 
-    def random(self) -> random.Random:
+    def random(self) -> Random:
         return self._ctx.random()
 
     async def sleep(self, delay: float) -> None:
@@ -471,7 +471,7 @@ class WorkflowContextImpl:
                     try:
                         await self._fill(port, pending, block=True)
                         interruption = Interrupted(pending.popleft())
-                    except Exception as error:  # ruff: ignore[blind-except]
+                    except Exception as error:  # ruff: ignore[BLE001]
                         interruption = error
                     cancelled = task.cancel()
 

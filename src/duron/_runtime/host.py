@@ -605,7 +605,7 @@ class SQLiteScheduler(Scheduler):
                 retryable=False,
                 max_attempts=_MAX_ATTEMPTS,
             )
-        except Exception as error:  # ruff: ignore[blind-except]  # Abandon the attempt and retry infrastructure failures.
+        except Exception as error:  # ruff: ignore[BLE001]  # Abandon the attempt and retry infrastructure failures.
             # Storage and unclassified failures retry within a bounded budget.
             await self._store.job_attempt_failed(
                 self._namespace,

@@ -27,7 +27,7 @@ Homepage = "https://brian14708.github.io/duron/"
 Source = "https://github.com/brian14708/duron"
 
 [build-system]
-requires = ["uv_build>=0.9.3,<0.13.0"]
+requires = ["uv_build>=0.9.3,<0.14.0"]
 build-backend = "uv_build"
 
 [dependency-groups]
@@ -60,9 +60,11 @@ docs = [
 select = ["ALL"]
 ignore = [
     "missing-trailing-comma", "assert", "CPY",
-    "D10", "incorrect-blank-line-before-class", "missing-blank-line-after-summary", "multi-line-summary-second-line",
+    "D10", "D203", "D205", "D213",
     "FIX", "missing-todo-author", "missing-todo-link",
     "PLR09", "magic-value-comparison", "too-many-statements-in-try-clause", "complex-structure",
+    # Use stable codes for rules whose names differ between uv's Ruff and Nix's Ruff.
+    "rule-codes-in-selectors", "rule-codes-in-suppression-comments",
 ]
 preview = true
 future-annotations = true

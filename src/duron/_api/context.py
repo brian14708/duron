@@ -7,9 +7,9 @@ from typing import TYPE_CHECKING, Generic, overload
 from typing_extensions import ParamSpec, Protocol, TypeVar
 
 if TYPE_CHECKING:
-    import random
     from collections.abc import Awaitable
     from datetime import datetime
+    from random import Random
 
     from duron._api.effect import Effect
     from duron._api.effect_run import EffectRun
@@ -78,7 +78,7 @@ class WorkflowContext(Protocol):
         """
         ...
 
-    def random(self) -> random.Random:
+    def random(self) -> Random:
         """Return a deterministic, replay-stable random number generator.
 
         Returns:

@@ -66,7 +66,7 @@ def validate_schema(schema: object, *, allow_unspecified: bool = False) -> None:
     Raises:
         TypeError: If the annotation cannot be validated at a wire boundary.
 
-    """  # ruff: ignore[docstring-extraneous-exception]
+    """  # ruff: ignore[DOC502]
     _validate_schema(schema, allow_unspecified=allow_unspecified, seen=[])
 
 

@@ -204,7 +204,7 @@ class ApplicationError(DuronError):
         return self.__cause__
 
 
-class Interrupted(DuronError):  # ruff: ignore[error-suffix-on-exception-name]
+class Interrupted(DuronError):  # ruff: ignore[N818]
     """A signal interrupted an interruptible block.
 
     Attributes:

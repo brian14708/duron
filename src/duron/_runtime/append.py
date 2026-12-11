@@ -215,7 +215,7 @@ class AppendWriter:
                     self._release(group)
                     start = end
                 active = []
-        except (Exception, asyncio.CancelledError) as exc:  # ruff: ignore[blind-except]
+        except (Exception, asyncio.CancelledError) as exc:  # ruff: ignore[BLE001]
             if isinstance(exc, ClaimLostError):
                 error: ClaimLostError | StorageError = ClaimLostError(
                     "backend claim was lost while appending to the run"

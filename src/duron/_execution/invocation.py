@@ -99,7 +99,7 @@ class Executor(Protocol):
         ...
 
 
-class ApplicationFailure(Exception):  # ruff: ignore[error-suffix-on-exception-name]
+class ApplicationFailure(Exception):  # ruff: ignore[N818]
     """An executor's final application failure, recorded as the underlying error."""
 
     def __init__(self, error: Exception) -> None:

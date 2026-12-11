@@ -1,8 +1,8 @@
 {
   "name": "Duron",
-  "image": "mcr.microsoft.com/devcontainers/python:2-3",
+  "image": "mcr.microsoft.com/devcontainers/python:3-3",
   "features": {
-    "ghcr.io/devcontainers/features/node:1": {},
+    "ghcr.io/devcontainers/features/node:2": {},
     "ghcr.io/devcontainers-extra/features/uv:1": {}
   },
   "postCreateCommand": "uv sync --locked",

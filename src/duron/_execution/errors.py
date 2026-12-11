@@ -14,7 +14,7 @@ _MAX_CAUSE_DEPTH = 50
 def _message(error: BaseException) -> str:
     try:
         return str(error)
-    except Exception:  # ruff: ignore[blind-except]  # Error formatting must not block persistence.
+    except Exception:  # ruff: ignore[BLE001]  # Error formatting must not block persistence.
         return "<exception message unavailable>"
 
 

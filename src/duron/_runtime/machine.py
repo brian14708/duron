@@ -412,7 +412,7 @@ class RunMachine(Generic[_T]):
                     result = await completion
                 except asyncio.CancelledError:
                     self._workflow_cancelled()
-                except Exception as error:  # ruff: ignore[blind-except]
+                except Exception as error:  # ruff: ignore[BLE001]
                     self._application_failure(outcome, error)
                 else:
                     try:
@@ -1172,7 +1172,7 @@ class RunMachine(Generic[_T]):
         except StorageError:
             # Leave this operation pending so recovery retries the storage read.
             raise
-        except (Exception, asyncio.CancelledError) as e:  # ruff: ignore[blind-except]
+        except (Exception, asyncio.CancelledError) as e:  # ruff: ignore[BLE001]
             entry["error"] = encode_error(e)
         entry["ts"] = self._now_us
         if self._state.phase is Phase.CLOSED or self._loop.is_closed():
