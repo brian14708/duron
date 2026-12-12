@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     from duron._execution.models import EffectOperation, HandleReference
     from duron._hints import TypeHint
     from duron._runtime.loop import EventLoop
-    from duron.storage import EventStore
+    from duron.log import LogStore
 
     _T = TypeVar("_T")
 
@@ -54,7 +54,7 @@ class InputSelection(InputBatch):
 
 
 async def read_inputs(
-    store: EventStore, run_id: str, port: str, after: int, *, limit: int = 1024
+    store: LogStore, run_id: str, port: str, after: int, *, limit: int = 1024
 ) -> list[tuple[int, JSONValue, bool]]:
     values: list[tuple[int, JSONValue, bool]] = []
     async for offset, entry in iter_entries(
@@ -79,7 +79,7 @@ class Context:
         seed: str,
         *,
         executor: EffectRegistry,
-        store: EventStore,
+        store: LogStore,
         run_id: str,
     ) -> None:
         self._loop: EventLoop = loop
@@ -101,7 +101,7 @@ class Context:
 
         # Record the batch as a runtime call so replay consumes exactly the
         # same messages, even when new deliveries arrive during recovery.
-        return await self._wait(read, return_type=InputBatch)
+        return await self._wait(read, return_type=InputBatch, input_ports=(port,))
 
     async def select_input(
         self,
@@ -154,6 +154,9 @@ class Context:
             return_type=InputSelection,
             deadline=deadline,
             suspendable=all(candidate.port for candidate in candidates),
+            input_ports=tuple(
+                candidate.port for candidate in candidates if candidate.port
+            ),
         )
 
     async def sleep_until(self, deadline: float) -> None:
@@ -169,12 +172,18 @@ class Context:
         return_type: TypeHint[_T],
         deadline: float | None = None,
         suspendable: bool = True,
+        input_ports: tuple[str, ...] = (),
     ) -> _T:
         self._check()
         return await create_op(
             self._loop,
             WaitCall(
-                poll, return_type, contextvars.copy_context(), deadline, suspendable
+                poll,
+                return_type,
+                contextvars.copy_context(),
+                deadline,
+                suspendable,
+                input_ports,
             ),
         )
 

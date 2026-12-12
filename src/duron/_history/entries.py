@@ -43,6 +43,7 @@ class InputAcceptedEntry(BaseEntry):
 class PromiseCreateEntry(BaseEntry):
     type: Literal["promise.create"]
     ref: NotRequired[Ref]
+    contract: NotRequired[JSONValue]
     args: NotRequired[list[JSONValue]]
     kwargs: NotRequired[dict[str, JSONValue]]
 
@@ -75,7 +76,7 @@ class BarrierEntry(BaseEntry):
     type: Literal["barrier"]
 
 
-Entry = (
+LogEntry = (
     InputAcceptedEntry
     | PromiseCreateEntry
     | PromiseCompleteEntry

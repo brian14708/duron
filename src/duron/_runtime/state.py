@@ -23,6 +23,17 @@ class Phase(Enum):
     CLOSED = auto()
 
 
+@dataclass(frozen=True, slots=True)
+class WaitCondition:
+    """A run that can be resumed on input or a durable deadline."""
+
+    deadline: float | None
+    """Earliest deadline in Unix seconds, if the run has a timer."""
+
+    input_ports: tuple[str, ...]
+    """Names of the inputs the workflow is waiting to receive."""
+
+
 @dataclass(slots=True)
 class Operation:
     """An admitted operation; worker state never substitutes for durable state."""

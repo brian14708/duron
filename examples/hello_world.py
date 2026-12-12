@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 import duron
+from duron.contrib.sqlite import SQLiteStore
 
 
 @duron.effect
@@ -20,9 +21,12 @@ async def hello(ctx: duron.WorkflowContext, name: str) -> str:
 
 
 async def run_workflow(name: str, database: Path, *, run_id: str) -> str:
-    async with duron.SQLiteScheduler(database, workflows=[hello]) as scheduler:
-        run = await scheduler.submit(hello, run_id, name)
-        return await run.result()
+    async with SQLiteStore(database) as store:
+        engine = duron.Engine(store)
+        async with await engine.start(hello, run_id, name) as session:
+            outcome = await session.run()
+            assert isinstance(outcome, duron.Completed)
+            return outcome.result
 
 
 def main() -> None:

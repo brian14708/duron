@@ -1,16 +1,16 @@
 # `duron.errors` module
 
 Application failures are recorded as outcomes and delivered as `ApplicationError`.
-Runtime failures describe problems with definitions, history, ownership, or
-scheduling. Cancellation is handled separately; let `asyncio.CancelledError`
-propagate so the runtime can complete cleanup.
+Runtime failures describe problems with definitions, history, or ownership.
+Cancellation is handled separately; let `asyncio.CancelledError` propagate so
+the runtime can complete cleanup.
 
 ## Application failures
 
 Effects record ordinary exceptions as outcomes. Every persisted application
 failure is delivered as `ApplicationError`, both during the first execution and
-on replay. Uncaught workflow failures observed through `run.result()` use the
-same type. Cancellation remains separate.
+on replay. Uncaught workflow failures from `RunSession.run()` use the same type.
+Cancellation remains separate.
 
 `ApplicationError` exposes `type_name`, `message`, optional JSON `details`, and
 `cause` (also available as Python's `__cause__`). For ordinary exceptions,
@@ -37,14 +37,12 @@ persists details as finite JSON; it never sends exception objects to the codec.
 
 ## Runtime failures
 
-### Submission and run lifecycle
+### Workflow lifecycle
 
 | Error | Meaning and response |
 | --- | --- |
-| `SubmissionConflictError` | A run ID identifies a different immutable invocation. |
 | `ContractMismatchError` | A reference differs from the persisted or registered contract. |
 | `RunCancelledError` | The workflow acknowledged durable cancellation. |
-| `RunFailedError` | No workflow outcome is available because the run is blocked or scheduling failed. `kind` is a `FailureKind`, including `INTERRUPTED_EFFECT` for an effect without an outcome. |
 | `RunNotFoundError` | An operation selected an absent run. |
 
 ### Definitions and history
@@ -52,7 +50,7 @@ persists details as finite JSON; it never sends exception objects to the codec.
 | Error | Meaning and response |
 | --- | --- |
 | `HistoryMismatchError` | The selected definition, inputs, or operation sequence disagrees with history. Use compatible code for that run, or start a new run. |
-| `InterruptedEffectError` | Replay found an effect call without a final outcome. The scheduler marks the run `BLOCKED` and will not invoke the effect again. |
+| `InterruptedEffectError` | Replay found an effect call without a final outcome. Replay stops before invoking the effect again. |
 | `WorkflowDefinitionError` | The definition or port interface is invalid, or input consumers overlap with an interruptible scope. |
 | `CorruptLogError` | A persisted record cannot be decoded or validated. Inspect the underlying history and its reported offset. |
 
@@ -69,7 +67,7 @@ persists details as finite JSON; it never sends exception objects to the codec.
 
 | Error | Meaning and response |
 | --- | --- |
-| `StorageError` | A storage operation failed, or another scheduler or store owns the database file. |
+| `StorageError` | A storage operation failed or the store cannot perform the requested operation. |
 | `ClaimLostError` | The write claim no longer belongs to this owner. Stop using the stale owner. |
 | `ClaimBusyError` | Another owner holds the claim. Wait for release. |
 | `RunUnavailableError` | The effect's run owner is no longer accepting operations. |
@@ -82,4 +80,12 @@ persists details as finite JSON; it never sends exception objects to the codec.
 standard `TypeError` or `ValueError`; cancellation uses `asyncio.CancelledError`.
 Ownership and history errors propagate as runtime failures.
 
+The optional SQLite host reports
+`duron.contrib.sqlite.SubmissionConflictError` when a run ID identifies a
+different invocation. Its `duron.contrib.sqlite.RunFailedError` includes a
+`duron.contrib.sqlite.FailureKind` describing why the host stopped the job. An
+interrupted effect is never invoked again.
+
 ## ::: duron.errors
+
+## ::: duron.contrib.sqlite.errors

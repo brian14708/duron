@@ -41,6 +41,7 @@ from typing import TypeVar, cast
 
 import duron
 from duron.codec import DefaultCodec, JSONValue, TypeHint
+from duron.contrib.sqlite import SQLiteScheduler
 
 T = TypeVar("T")
 
@@ -74,7 +75,7 @@ async def echo(ctx: duron.WorkflowContext, order: Order) -> Order:
 
 
 async def example() -> None:
-    async with duron.SQLiteScheduler(":memory:", workflows=[echo]) as scheduler:
+    async with SQLiteScheduler(":memory:", workflows=[echo]) as scheduler:
         for _ in range(2):
             run = await scheduler.submit(echo, "order", Order("A-1"))
             assert await run.result() == Order("A-1")

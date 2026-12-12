@@ -7,7 +7,6 @@ conditions. Invalid arguments can also raise standard Python exceptions.
 
 from __future__ import annotations
 
-from enum import StrEnum
 from typing import TYPE_CHECKING
 
 from duron.codec import DefaultCodec
@@ -24,7 +23,6 @@ __all__ = (
     "CorruptLogError",
     "DuronError",
     "ExecutionCompletedError",
-    "FailureKind",
     "HistoryMismatchError",
     "Interrupted",
     "InterruptedEffectError",
@@ -34,26 +32,12 @@ __all__ = (
     "PortClosedError",
     "PostConflictError",
     "RunCancelledError",
-    "RunFailedError",
     "RunNotFoundError",
     "RunUnavailableError",
     "StorageError",
-    "SubmissionConflictError",
     "WorkflowDefinitionError",
     "WorkflowError",
 )
-
-
-class FailureKind(StrEnum):
-    """Why the scheduler stopped running a job without a workflow outcome."""
-
-    HISTORY_MISMATCH = "history_mismatch"
-    INTERRUPTED_EFFECT = "interrupted_effect"
-    CONTRACT_MISMATCH = "contract_mismatch"
-    CORRUPT_HISTORY = "corrupt_history"
-    UNAVAILABLE = "unavailable"
-    INVALID = "invalid"
-    INFRASTRUCTURE = "infrastructure"
 
 
 class DuronError(Exception):
@@ -94,30 +78,12 @@ class InterruptedEffectError(HistoryMismatchError):
         self.operation_id = operation_id
 
 
-class SubmissionConflictError(WorkflowError):
-    """A run ID already identifies a different immutable invocation."""
-
-
 class ContractMismatchError(WorkflowError):
     """A workflow reference does not match the persisted or registered contract."""
 
 
 class RunCancelledError(WorkflowError):
     """The durable workflow acknowledged cancellation."""
-
-
-class RunFailedError(WorkflowError):
-    """No workflow outcome is available because the run is blocked or failed.
-
-    ``kind`` classifies the failure. ``INFRASTRUCTURE`` means the retry budget
-    was exhausted; ``INVALID`` means a deterministic input or codec failure.
-    A blocked run may resume when its implementation becomes available, but an
-    interrupted effect is never invoked again.
-    """
-
-    def __init__(self, message: str, kind: FailureKind) -> None:
-        super().__init__(message)
-        self.kind = kind
 
 
 class RunNotFoundError(WorkflowError):

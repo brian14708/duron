@@ -3,23 +3,52 @@ from __future__ import annotations
 # pyright: reportPrivateUsage=false
 # ruff: file-ignore[private-member-access]
 import asyncio
-from itertools import starmap
 from typing import TYPE_CHECKING
 from typing_extensions import override
 
 import pytest
 
 import duron
-from duron._history.encoding import decode_record
+from duron.contrib.sqlite import SQLiteScheduler, SQLiteStore
 from duron.errors import StorageError
-from duron.storage import SQLiteStore
 from tests.helpers import assert_unloaded, execute
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
 
-    from duron.storage import ClaimToken, Event, TerminalState
+    from duron.log import ClaimToken, LogEntry
+
+
+class EnginePorts(duron.PortSet):
+    command = duron.Input[int]()
+
+
+async def test_engine_waits_and_resumes_under_host_control() -> None:
+    @duron.workflow(ports=EnginePorts)
+    async def flow(ctx: duron.WorkflowContext) -> int:
+        return await ctx.port(EnginePorts.command).receive()
+
+    async with SQLiteStore(":memory:") as store:
+        engine = duron.Engine(store)
+        async with await engine.start(flow, "engine-wait") as session:
+            waiting = await session.run()
+
+        assert isinstance(waiting, duron.Waiting)
+        assert waiting.deadline is None
+        assert waiting.input_ports == (EnginePorts.command.name,)
+
+        deliveries: list[bool] = []
+
+        async def deliver(running: duron.RunSession[int]) -> None:
+            deliveries.append(True)
+            await running.send(EnginePorts.command, 42)
+
+        async with await engine.resume(flow, "engine-wait") as session:
+            outcome = await session.run(deliver=deliver)
+
+        assert deliveries == [True]
+        assert outcome == duron.Completed(42), await store.read("engine-wait")
 
 
 async def test_shutdown_during_append_recovers_without_background_errors() -> None:
@@ -31,10 +60,9 @@ async def test_shutdown_during_append_recovers_without_background_errors() -> No
 
         @override
         async def append(
-            self, run_id: str, token: ClaimToken, records: Sequence[Event]
+            self, run_id: str, token: ClaimToken, entries: Sequence[LogEntry]
         ) -> Sequence[int]:
-            offsets = await super().append(run_id, token, records)
-            entries = starmap(decode_record, zip(records, offsets, strict=True))
+            offsets = await super().append(run_id, token, entries)
             if not self.paused and any(
                 entry["type"] == "promise.create" and entry["source"] == "task"
                 for entry in entries
@@ -67,34 +95,32 @@ async def test_shutdown_during_append_recovers_without_background_errors() -> No
         loop.set_exception_handler(previous)
 
 
-@pytest.mark.parametrize("commit", ["append", "finish"])
+@pytest.mark.parametrize("terminal", [False, True])
 async def test_lost_commit_acknowledgement_recovers_without_repeating_effects(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, commit: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, terminal: bool
 ) -> None:
-    append, finish = SQLiteStore.append, SQLiteStore.finish
+    append = SQLiteStore.append
     lost_ack = False
     calls: list[bool] = []
 
     async def uncertain_commit(
-        self: SQLiteStore,
-        run_id: str,
-        token: ClaimToken,
-        records: Sequence[Event],
-        state: TerminalState | None = None,
+        self: SQLiteStore, run_id: str, token: ClaimToken, records: Sequence[LogEntry]
     ) -> Sequence[int]:
         nonlocal lost_ack
-        offsets = (
-            await append(self, run_id, token, records)
-            if state is None
-            else await finish(self, run_id, token, records, state)
-        )
-        if not lost_ack:
+        offsets = await append(self, run_id, token, records)
+        header = await self.read(run_id, limit=1)
+        target = header[0][1]["id"]
+        if not lost_ack and any(
+            entry["type"] == "promise.complete"
+            and (entry["promise_id"] == target) is terminal
+            for entry in records
+        ):
             lost_ack = True
             msg = "commit succeeded but acknowledgement was lost"
             raise StorageError(msg)
         return offsets
 
-    monkeypatch.setattr(SQLiteStore, commit, uncertain_commit)
+    monkeypatch.setattr(SQLiteStore, "append", uncertain_commit)
 
     @duron.effect
     async def work(_ctx: duron.EffectContext) -> int:
@@ -107,12 +133,12 @@ async def test_lost_commit_acknowledgement_recovers_without_repeating_effects(
 
     path = tmp_path / "uncertain.db"
     async with asyncio.timeout(3):
-        async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+        async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
             run = await scheduler.submit(flow, "uncertain")
             assert await run.result() == 42
             # Observers can see the outcome before the owner's retry finishes.
             await assert_unloaded(scheduler._store, run.id)
-        async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+        async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
             run = await scheduler.open(flow, "uncertain")
             assert await run.result() == 42
     assert lost_ack

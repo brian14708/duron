@@ -10,7 +10,7 @@ from duron.errors import InvalidPostError
 
 if TYPE_CHECKING:
     from duron._hints import JSONValue
-    from duron._history.entries import Entry
+    from duron._history.entries import LogEntry
 
 
 MAX_POST_KEY_BYTES = 1024
@@ -38,7 +38,7 @@ def event_id(run_seed: str, owner_id: str, key: str, *scope: str) -> str:
     return digest("duron.post.id.v0", [run_seed, owner_id, key, *scope])
 
 
-def event_content(entry: Entry) -> bytes:
+def event_content(entry: LogEntry) -> bytes:
     return canonical_json(
         cast(
             "JSONValue",

@@ -7,14 +7,14 @@ from typing import TYPE_CHECKING
 import pytest
 
 import duron
-from duron._history.encoding import decode_record
+from duron.contrib.sqlite import SQLiteScheduler
 from duron.errors import Interrupted, PortClosedError, WorkflowDefinitionError
 from tests.helpers import execute
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from duron.storage import EventStore
+    from duron.log import LogStore
 
 
 def test_port_contracts_reject_mutation_and_ambiguous_inheritance() -> None:
@@ -42,7 +42,7 @@ def test_port_contracts_reject_mutation_and_ambiguous_inheritance() -> None:
 
 
 async def test_concurrent_port_creation_with_shared_context_replays(
-    backend: EventStore,
+    backend: LogStore,
 ) -> None:
     class Ports(duron.PortSet):
         events = duron.Output[int]()
@@ -59,7 +59,7 @@ async def test_concurrent_port_creation_with_shared_context_replays(
 
     await execute(flow, backend, "shared-context")
     before = await backend.read("shared-context")
-    entries = [decode_record(record, offset) for offset, record in before]
+    entries = [entry for _, entry in before]
     assert [entry["value"] for entry in entries if entry["type"] == "stream.emit"] == [
         1,
         2,
@@ -122,7 +122,7 @@ async def test_interruptible_input_consumes_queued_and_live_values_and_replays(
                 pytest.fail("closed input was accepted")
         return [str(queued.value.value), live]
 
-    async with duron.SQLiteScheduler(
+    async with SQLiteScheduler(
         tmp_path / "interrupt.db", workflows=[flow]
     ) as scheduler:
         run = await scheduler.submit(flow.ref, "interrupt-input")
@@ -159,7 +159,7 @@ async def test_interruptible_input_resumes_after_host_shutdown(tmp_path: Path) -
         return "unexpected"
 
     async def stop_host() -> None:
-        async with duron.SQLiteScheduler(
+        async with SQLiteScheduler(
             tmp_path / "resume.db", workflows=[flow]
         ) as scheduler:
             run = await scheduler.submit(flow.ref, "resume-input")
@@ -168,9 +168,7 @@ async def test_interruptible_input_resumes_after_host_shutdown(tmp_path: Path) -
 
     with pytest.raises(asyncio.CancelledError):
         await stop_host()
-    async with duron.SQLiteScheduler(
-        tmp_path / "resume.db", workflows=[flow]
-    ) as scheduler:
+    async with SQLiteScheduler(tmp_path / "resume.db", workflows=[flow]) as scheduler:
         run = await scheduler.open(flow.ref, "resume-input")
         await run.port(Ports.stop).send("resumed")
         assert await run.result() == "resumed"

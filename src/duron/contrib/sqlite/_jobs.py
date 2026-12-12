@@ -7,20 +7,15 @@ import time
 from typing import TYPE_CHECKING, TypeVar, cast
 
 from duron._execution.models import canonical_json
-from duron.errors import (
-    FailureKind,
-    PortClosedError,
-    PostConflictError,
-    RunNotFoundError,
-    SubmissionConflictError,
-)
-from duron.storage._protocol import InboxMessage, ScheduledRun
+from duron.contrib.sqlite._protocol import InboxMessage, ScheduledRun
+from duron.contrib.sqlite.errors import FailureKind, SubmissionConflictError
+from duron.errors import PortClosedError, PostConflictError, RunNotFoundError
 
 if TYPE_CHECKING:
     import sqlite3
     from collections.abc import Callable, Sequence
 
-    from duron._history.entries import Entry
+    from duron._history.entries import LogEntry
 
 _R = TypeVar("_R")
 
@@ -45,7 +40,7 @@ def _row(row: Sequence[object]) -> ScheduledRun:
 
 
 class SQLiteJobs:
-    """SQLite :class:`JobStore` operations, mixed into ``SQLiteStore``."""
+    """SQLite job and inbox operations, mixed into ``SQLiteStore``."""
 
     async def _run(
         self,
@@ -271,7 +266,7 @@ class SQLiteJobs:
                 (namespace, run_id, inbox_id),
             ).fetchone()
             if accepted is not None:
-                entry = cast("Entry", json.loads(accepted[0]))
+                entry = cast("LogEntry", json.loads(accepted[0]))
                 if (
                     entry["type"] != "input.accept"
                     or entry["port"] != port

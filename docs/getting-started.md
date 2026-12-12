@@ -10,6 +10,10 @@ uv run python examples/hello_world.py hello.db
 The first invocation prints its effect's greeting. Reusing the database and run
 ID returns the committed result without performing the effect again.
 
+Duron core exposes `Engine` and the `LogStore` contract for hosts that manage
+their own scheduling. This guide uses `SQLiteScheduler` from
+`duron.contrib.sqlite` as a ready-made local host.
+
 ## Define workflows and effects
 
 A workflow coordinates durable operations through `WorkflowContext`. Effects
@@ -19,6 +23,7 @@ results. Call effects with `await ctx.call(effect, ...)`.
 
 ```python
 import duron
+from duron.contrib.sqlite import SQLiteScheduler
 
 
 @duron.effect
@@ -32,7 +37,7 @@ async def hello(ctx: duron.WorkflowContext, name: str) -> str:
 
 
 async def example() -> str:
-    async with duron.SQLiteScheduler("app.db", workflows=[hello]) as scheduler:
+    async with SQLiteScheduler("app.db", workflows=[hello]) as scheduler:
         run = await scheduler.submit(hello, "hello-alice", "Alice")
         return await run.result()
 ```
@@ -46,7 +51,8 @@ Use `":memory:"` for a temporary database in tests.
 A run ID identifies one business operation. `submit(workflow_or_ref, run_id, ...)`
 saves the workflow contract and arguments, including defaults, before returning
 a handle. Retrying the same submission returns the existing run. Reusing the ID
-with different arguments or a different reference raises `SubmissionConflictError`.
+with different arguments or a different reference raises
+`duron.contrib.sqlite.SubmissionConflictError`.
 Use a new ID to start a new operation.
 
 To observe an existing run, call `await scheduler.open(hello, "hello-alice")`.
@@ -149,7 +155,7 @@ an implementation stay blocked until compatible code is registered.
 Names default to the function's module and qualified name and can be overridden
 with `name=...`. Keep changes compatible with existing runs, or choose a new
 name for incompatible definitions. See
-[definition identity](reference/duron.md#definition-identity) for the full rules.
+[workflow contracts](reference/duron.md#workflow-behavior) for the full rules.
 
 ## Write workflows that can replay
 
@@ -158,5 +164,6 @@ Keep workflow control flow deterministic. Use `ctx.now()`, `ctx.random()`, and
 results replay; a committed call without a final outcome blocks the run.
 Use stable application operation IDs to reconcile uncertain external work.
 
-See [workflow ports](guides/host-ports.md), [effect runs](guides/effect-runs.md),
-[recovery](guides/recovery.md), and [storage](reference/storage.md).
+See [the engine API](reference/engine.md), [the log contract](reference/log.md),
+[workflow ports](guides/host-ports.md), [effect runs](guides/effect-runs.md),
+and [recovery](guides/recovery.md).

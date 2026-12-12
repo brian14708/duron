@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Generic, cast, overload
 from typing_extensions import TypeVar
 
-from duron._api.ports import Input, Output, PortReader, _check_port
+from duron._api.ports import Input, Output, OutputCursor, PortReader, _check_port
 from duron._runtime.ops import OwnedChannelExit, create_op
 
 if TYPE_CHECKING:
@@ -20,7 +20,6 @@ if TYPE_CHECKING:
 
     from duron._api.effect import Effect
     from duron._api.ports import Reader, Sender, _Port
-    from duron._api.run import OutputCursor
     from duron._execution.handles import CommandSender
     from duron._runtime.api_context import WorkflowContextImpl
     from duron._runtime.channels import Stream

@@ -28,7 +28,7 @@ from duron._execution.posting import Receipt, event_content, event_id
 from duron._execution.registration import event_arguments
 from duron._execution.validation import validate_value
 from duron._hints import UnspecifiedType
-from duron._history.encoding import decode_record, random_id
+from duron._history.encoding import random_id
 from duron._runtime.channels import OwnedSignalState
 from duron._runtime.state import Phase
 from duron.errors import (
@@ -40,7 +40,6 @@ from duron.errors import (
     PortClosedError,
     PostConflictError,
 )
-from duron.storage._sqlite import SQLiteStore
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -49,7 +48,7 @@ if TYPE_CHECKING:
     from duron._execution.models import EffectOperation
     from duron._hints import JSONValue
     from duron._history.entries import (
-        Entry,
+        LogEntry,
         PromiseCompleteEntry,
         StreamCompleteEntry,
         StreamEmitEntry,
@@ -57,7 +56,7 @@ if TYPE_CHECKING:
     from duron._runtime.append import AppendWriter
     from duron._runtime.state import MachineState, Operation
     from duron.codec import Codec
-    from duron.storage._protocol import EventStore
+    from duron.log import LogStore
 
 
 _R = TypeVar("_R")
@@ -75,10 +74,11 @@ class ExecutionSession:
         state: MachineState,
         registry: EffectRegistry,
         codec: Codec,
-        backend: EventStore,
+        backend: LogStore,
         writer: AppendWriter,
         check_ingress: Callable[[], None],
         wait_for_append: Callable[[int], Awaitable[int]],
+        report_slots: asyncio.Semaphore,
     ) -> None:
         self._state = state
         self._registry = registry
@@ -87,13 +87,7 @@ class ExecutionSession:
         self._writer = writer
         self._check_ingress = check_ingress
         self._wait_for_append = wait_for_append
-        # Share admission across all runs using a SQLite connection. Otherwise
-        # completion lookups can flood the queue ahead of durable outcomes.
-        self._report_slots = (
-            backend._report_slots
-            if isinstance(backend, SQLiteStore)
-            else asyncio.Semaphore(256)
-        )
+        self._report_slots = report_slots
 
     def _validate_execution(self, request: ExecutionRequest[_R]) -> None:
         if (
@@ -122,9 +116,9 @@ class ExecutionSession:
         operation = self._state.operations.get(id_)
         call = operation.committed if operation is not None else None
         if call is None:
-            existing = await self._backend.read_event(self._state.run_id, id_)
+            existing = await self._backend.read_entry(self._state.run_id, id_)
             if existing is not None and existing[0] <= self._state.frontier:
-                entry = decode_record(existing[1], existing[0])
+                entry = existing[1]
                 if entry["type"] == "promise.create" and entry["source"] == "task":
                     call = entry
         if call is None:
@@ -140,12 +134,11 @@ class ExecutionSession:
             raise InvalidExecutionRequestError(msg)
         return operation
 
-    async def _receipt(self, entry: Entry) -> Receipt | None:
-        existing = await self._backend.read_event(self._state.run_id, entry["id"])
+    async def _receipt(self, entry: LogEntry) -> Receipt | None:
+        existing = await self._backend.read_entry(self._state.run_id, entry["id"])
         if existing is None or existing[0] > self._state.frontier:
             return None
-        offset, record = existing
-        recorded = decode_record(record, offset)
+        offset, recorded = existing
         if event_content(recorded) != event_content(entry):
             msg = "event ID was already committed with different content"
             raise PostConflictError(msg)
@@ -291,10 +284,9 @@ class ExecutionSession:
             limit=128,
             stream_id=signal.reference.channel_id,
         ):
-            for offset, record in page:
+            for offset, entry in page:
                 if offset > self._state.frontier:
                     return None
-                entry = decode_record(record, offset)
                 cursor = offset
                 if (
                     entry["type"] == "stream.emit"
@@ -325,8 +317,8 @@ class ExecutionSession:
 
     def _finalize_channels(
         self, operation: EffectOperation, entry: PromiseCompleteEntry
-    ) -> Sequence[Entry]:
-        closures: list[Entry] = []
+    ) -> Sequence[LogEntry]:
+        closures: list[LogEntry] = []
         for reference in operation.handles:
             if (
                 direction_claims_channel(reference.direction)

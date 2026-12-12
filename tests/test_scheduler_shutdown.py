@@ -7,15 +7,20 @@ import pytest
 
 import duron
 from duron._runtime.machine import RunMachine
-from duron.errors import FailureKind, RunFailedError
-from duron.storage import SQLiteStore
+from duron.contrib.sqlite import (
+    FailureKind,
+    RunFailedError,
+    RunState,
+    SQLiteScheduler,
+    SQLiteStore,
+)
 from tests.helpers import wait_suspended
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
     from pathlib import Path
 
-    from duron.storage import ClaimToken, Event
+    from duron.log import ClaimToken, LogEntry
 
 
 async def test_shutdown_drains_effect_and_defers_next_call(tmp_path: Path) -> None:
@@ -40,7 +45,7 @@ async def test_shutdown_drains_effect_and_defers_next_call(tmp_path: Path) -> No
 
     path = tmp_path / "drain.db"
     async with asyncio.timeout(3):
-        async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+        async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
             run = await scheduler.submit(flow, "operation")
             await started.wait()
             shutdown = asyncio.create_task(scheduler.shutdown())
@@ -48,11 +53,11 @@ async def test_shutdown_drains_effect_and_defers_next_call(tmp_path: Path) -> No
             assert not shutdown.done()
             with pytest.raises(RuntimeError, match="shutting down"):
                 await scheduler.submit(flow, "rejected")
-            assert (await run.status()).state is duron.RunState.RUNNING
+            assert (await run.status()).state is RunState.RUNNING
             finish.set()
             assert await shutdown == ()
             assert calls == ["first"]
-        async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+        async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
             run = await scheduler.open(flow, "operation")
             assert await run.result() == 3
             assert calls == ["first", "second"]
@@ -75,11 +80,11 @@ async def test_context_exit_drains_effect_and_commits_result(tmp_path: Path) -> 
 
     path = tmp_path / "context.db"
     async with asyncio.timeout(3):
-        async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+        async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
             await scheduler.submit(flow, "operation")
             await started.wait()
             asyncio.get_running_loop().call_soon(finish.set)
-        async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+        async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
             run = await scheduler.open(flow, "operation")
             assert await run.result() == 42
             assert calls == [True]
@@ -105,13 +110,13 @@ async def test_shutdown_timeout_awaits_cleanup_and_reports_forced_runs(
 
     path = tmp_path / "timeout.db"
     async with asyncio.timeout(3):
-        async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+        async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
             await scheduler.submit(flow, "operation")
             await started.wait()
             assert await scheduler.shutdown(timeout=0.01) == ("operation",)
             assert cleaned.is_set()
             assert await scheduler.shutdown() == ("operation",)
-        async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+        async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
             run = await scheduler.open(flow, "operation")
             with pytest.raises(RunFailedError) as error:
                 await run.result()
@@ -131,7 +136,7 @@ async def test_concurrent_shutdown_and_cancelled_waiter_share_cleanup() -> None:
         await ctx.call(work)
 
     async with asyncio.timeout(3):
-        async with duron.SQLiteScheduler(":memory:") as scheduler:
+        async with SQLiteScheduler(":memory:") as scheduler:
             await scheduler.submit(flow, "operation")
             await started.wait()
             first = asyncio.create_task(scheduler.shutdown())
@@ -180,7 +185,7 @@ async def test_shutdown_wakes_suspended_run_observers(
     monkeypatch.setattr(SQLiteStore, "watch", watch)
     async with (
         asyncio.timeout(3),
-        duron.SQLiteScheduler(":memory:", idle_timeout=0) as scheduler,
+        SQLiteScheduler(":memory:", idle_timeout=0) as scheduler,
     ):
         run = await scheduler.submit(flow, "suspended")
         await wait_suspended(run)
@@ -205,7 +210,7 @@ async def test_reader_cannot_reopen_scheduler_database_after_shutdown(
         await ctx.port(Ports.events).emit(2)
 
     path = tmp_path / "reader.db"
-    async with duron.SQLiteScheduler(path) as scheduler:
+    async with SQLiteScheduler(path) as scheduler:
         run = await scheduler.submit(flow, "completed")
         await run.result()
         reader = run.port(Ports.events).reader(prefetch=1)
@@ -214,7 +219,7 @@ async def test_reader_cannot_reopen_scheduler_database_after_shutdown(
     with pytest.raises(RuntimeError, match="SQLite store is closed"):
         await anext(reader)
 
-    async with duron.SQLiteScheduler(path) as scheduler:
+    async with SQLiteScheduler(path) as scheduler:
         run = await scheduler.open(flow, "completed")
         assert [
             event async for event in run.port(Ports.events).reader(after=reader.cursor)
@@ -243,11 +248,11 @@ async def test_shutdown_preserves_workflow_coordination_for_active_effect(
 
     path = tmp_path / "coordination.db"
     async with asyncio.timeout(3):
-        async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+        async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
             await scheduler.submit(flow, "operation")
             await started.wait()
             assert await scheduler.shutdown() == ()
-        async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+        async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
             run = await scheduler.open(flow, "operation")
             assert await run.result() == 42
 
@@ -276,7 +281,7 @@ async def test_shutdown_during_replay_defers_uncommitted_effect(
     monkeypatch.setattr(RunMachine, "replay", replay)
     path = tmp_path / "replay.db"
     async with asyncio.timeout(3):
-        async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+        async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
             await scheduler.submit(flow, "operation")
             await replaying.wait()
             shutdown = asyncio.create_task(scheduler.shutdown())
@@ -285,7 +290,7 @@ async def test_shutdown_during_replay_defers_uncommitted_effect(
             assert await shutdown == ()
             assert calls == []
         monkeypatch.setattr(RunMachine, "replay", original)
-        async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+        async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
             run = await scheduler.open(flow, "operation")
             assert await run.result() == 42
             assert calls == [True]
@@ -316,7 +321,7 @@ async def test_shutdown_waits_for_accepted_submission(
     monkeypatch.setattr(SQLiteStore, "job_submit", submit)
     path = tmp_path / "submission.db"
     async with asyncio.timeout(3):
-        async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+        async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
             submission = asyncio.create_task(scheduler.submit(flow, "operation"))
             await submitting.wait()
             shutdown = asyncio.create_task(scheduler.shutdown())
@@ -325,7 +330,7 @@ async def test_shutdown_waits_for_accepted_submission(
             proceed.set()
             assert (await submission).id == "operation"
             assert await shutdown == ()
-        async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+        async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
             run = await scheduler.open(flow, "operation")
             assert await run.result() == 42
 
@@ -339,7 +344,7 @@ async def test_shutdown_waits_for_inflight_effect_call_commit(
     calls: list[bool] = []
 
     async def append(
-        self: SQLiteStore, run_id: str, token: ClaimToken, records: Sequence[Event]
+        self: SQLiteStore, run_id: str, token: ClaimToken, records: Sequence[LogEntry]
     ) -> Sequence[int]:
         offsets = await original(self, run_id, token, records)
         if not committing.is_set():
@@ -361,7 +366,7 @@ async def test_shutdown_waits_for_inflight_effect_call_commit(
     monkeypatch.setattr(SQLiteStore, "append", append)
     path = tmp_path / "commit.db"
     async with asyncio.timeout(3):
-        async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+        async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
             await scheduler.submit(flow, "operation")
             await committing.wait()
             shutdown = asyncio.create_task(scheduler.shutdown())
@@ -372,7 +377,7 @@ async def test_shutdown_waits_for_inflight_effect_call_commit(
             assert not shutdown.done()
             finish.set()
             assert await shutdown == ()
-        async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+        async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
             run = await scheduler.open(flow, "operation")
             assert await run.result() == 42
             assert calls == [True]
@@ -384,7 +389,7 @@ async def test_shutdown_during_rejected_idle_suspension_does_not_lose_wakeup(
     suspending, proceed = asyncio.Event(), asyncio.Event()
 
     async def suspend(
-        _self: duron.SQLiteScheduler, _run_id: str, _deadline: float | None
+        _self: SQLiteScheduler, _run_id: str, _deadline: float | None
     ) -> bool:
         suspending.set()
         await proceed.wait()
@@ -401,8 +406,10 @@ async def test_shutdown_during_rejected_idle_suspension_does_not_lose_wakeup(
     path = tmp_path / "suspending.db"
     async with asyncio.timeout(3):
         with monkeypatch.context() as patch:
-            patch.setattr("duron._runtime.host.SQLiteScheduler._job_suspend", suspend)
-            async with duron.SQLiteScheduler(
+            patch.setattr(
+                "duron.contrib.sqlite._scheduler.SQLiteScheduler._job_suspend", suspend
+            )
+            async with SQLiteScheduler(
                 path, workflows=[flow], idle_timeout=0
             ) as scheduler:
                 await scheduler.submit(flow, "operation")
@@ -411,7 +418,7 @@ async def test_shutdown_during_rejected_idle_suspension_does_not_lose_wakeup(
                 await asyncio.sleep(0)
                 proceed.set()
                 assert await shutdown == ()
-        async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+        async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
             run = await scheduler.open(flow, "operation")
             await run.port(Ports.commands).send(42)
             assert await run.result() == 42
@@ -419,6 +426,6 @@ async def test_shutdown_during_rejected_idle_suspension_does_not_lose_wakeup(
 
 @pytest.mark.parametrize("invalid_timeout", [-1.0, float("inf"), float("nan"), True])
 async def test_shutdown_rejects_invalid_timeouts(invalid_timeout: float) -> None:
-    async with duron.SQLiteScheduler(":memory:") as scheduler:
+    async with SQLiteScheduler(":memory:") as scheduler:
         with pytest.raises(ValueError, match="timeout"):
             await scheduler.shutdown(timeout=invalid_timeout)

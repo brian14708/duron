@@ -1,8 +1,9 @@
-# Host ports
+# SQLite host ports
 
-Use a run handle to send workflow input and read workflow output. The scheduler,
-run types, and `OutputCursor` are exported from `duron`. For a complete example,
-see [workflow and host ports](../guides/host-ports.md).
+The optional `duron.contrib.sqlite` integration provides `SQLiteScheduler` and typed
+run handles for applications that want built-in job admission and local
+dispatch. `OutputCursor` remains part of the core port API. For a complete
+example, see [workflow and host ports](../guides/host-ports.md).
 
 ## Send and close inputs
 
@@ -37,9 +38,10 @@ Ownership covers all namespaces; a second active scheduler on that file raises
 Readers drain committed values before ending. Recorded workflow failures are
 observed through `run.result()`. If a run is blocked or scheduling fails without
 a workflow outcome, the reader drains its committed values and then raises the
-same scheduling error as `run.result()`. This includes `HistoryMismatchError`,
-`ContractMismatchError`, and `RunFailedError`. Its cursor retains the last yielded
-value. After resolving a recoverable block, create a new reader from that cursor.
+same scheduling error as `run.result()`. This includes
+`HistoryMismatchError`, `ContractMismatchError`, and
+`duron.contrib.sqlite.RunFailedError`. Its cursor retains the last yielded value. After
+resolving a recoverable block, create a new reader from that cursor.
 
 `prefetch` must be a positive integer. It bounds reader buffering without
 applying backpressure to the producer.
@@ -63,3 +65,7 @@ the run, and recreate its readers to continue reading. If an unfinished effect
 blocks recovery, its committed output is still available.
 
 ## ::: duron.OutputCursor
+
+## SQLite integration API
+
+## ::: duron.contrib.sqlite

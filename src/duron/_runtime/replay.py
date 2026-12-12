@@ -11,7 +11,7 @@ if TYPE_CHECKING:
     import asyncio
     from collections.abc import AsyncIterator, Awaitable, Callable
 
-    from duron._history.entries import Entry
+    from duron._history.entries import LogEntry
     from duron._runtime.loop import WaitSet
     from duron._runtime.state import Operation
 
@@ -22,13 +22,13 @@ class ReplayState:
     __slots__ = ("pending",)
 
     def __init__(self) -> None:
-        self.pending: dict[str, Entry] = {}
+        self.pending: dict[str, LogEntry] = {}
 
     async def resume(
         self,
-        history: AsyncIterator[tuple[int, Entry]],
+        history: AsyncIterator[tuple[int, LogEntry]],
         advance: Callable[[int], Awaitable[WaitSet | None]],
-        apply: Callable[[int, Entry], bool],
+        apply: Callable[[int, LogEntry], bool],
         main: asyncio.Task[object],
         operations: dict[str, Operation],
     ) -> bool:
@@ -68,7 +68,7 @@ class ReplayState:
                 raise error
 
 
-def effect_identity(entry: Entry) -> tuple[object, ...] | None:
+def effect_identity(entry: LogEntry) -> tuple[object, ...] | None:
     if entry["type"] != "promise.create":
         return None
     ref = entry.get("ref")
@@ -79,7 +79,7 @@ def effect_identity(entry: Entry) -> tuple[object, ...] | None:
     return (ref["name"],)
 
 
-def validate_recorded_entry(expected: Entry, persisted: Entry) -> None:
+def validate_recorded_entry(expected: LogEntry, persisted: LogEntry) -> None:
     persisted_type = persisted["type"]
     if persisted_type != expected["type"]:
         msg = (

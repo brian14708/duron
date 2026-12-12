@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 import duron
+from duron.contrib.sqlite import SQLiteScheduler
 
 
 class CrashPorts(duron.PortSet):
@@ -44,7 +45,7 @@ async def unfinished_flow(ctx: duron.WorkflowContext, directory: str) -> int:
 
 
 async def main(directory: str) -> None:
-    async with duron.SQLiteScheduler(
+    async with SQLiteScheduler(
         Path(directory) / "crash.db", workflows=[flow]
     ) as scheduler:
         run = await scheduler.submit(flow, "crash", directory)
@@ -55,7 +56,7 @@ async def main(directory: str) -> None:
 
 
 async def run_unfinished(directory: str) -> None:
-    async with duron.SQLiteScheduler(
+    async with SQLiteScheduler(
         Path(directory) / "crash.db", workflows=[unfinished_flow]
     ) as scheduler:
         await scheduler.submit(unfinished_flow, "unfinished", directory)

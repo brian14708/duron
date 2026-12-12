@@ -8,6 +8,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Generic
 from typing_extensions import TypeVar
 
+from duron._api.ports import OutputCursor
 from duron._execution.handles import (
     CommandSender,
     PostingChannel,
@@ -23,7 +24,6 @@ from duron._execution.models import (
 )
 from duron._execution.posting import Receipt
 from duron._execution.validation import validate_value
-from duron._history.encoding import decode_record
 from duron._runtime.ops import (
     OwnedChannelExit,
     OwnedSignalSend,
@@ -32,11 +32,10 @@ from duron._runtime.ops import (
 )
 
 if TYPE_CHECKING:
-    from duron._api.run import OutputCursor
     from duron._hints import JSONValue, TypeHint
     from duron._runtime.loop import EventLoop
     from duron.codec import Codec
-    from duron.storage import EventStore
+    from duron.log import LogStore
 
 
 _T = TypeVar("_T")
@@ -69,7 +68,7 @@ class StreamReadBuffer(Generic[_T]):
     codec: Codec | None = None
 
     async def fill(
-        self, backend: EventStore, run_id: str, codec: Codec, frontier: int
+        self, backend: LogStore, run_id: str, codec: Codec, frontier: int
     ) -> None:
         # Drain decoded values before fetching another page. During replay the
         # backend also contains entries beyond the currently applied frontier.
@@ -87,13 +86,12 @@ class StreamReadBuffer(Generic[_T]):
             if not page:
                 self.scanned = frontier
                 return
-            for offset, record in page:
+            for offset, entry in page:
                 if offset > frontier:
                     self.scanned = frontier
                     return
                 if len(self.values) >= self.prefetch:
                     return
-                entry = decode_record(record, offset)
                 self.scanned = offset
                 if (
                     entry["type"] == "stream.emit"
@@ -180,8 +178,6 @@ class _StreamReader(Generic[_T]):
 
     @property
     def cursor(self) -> OutputCursor:
-        from duron._api.run import OutputCursor  # ruff: ignore[import-outside-top-level]  # Host/run import cycle.
-
         return OutputCursor(
             digest(
                 "duron.output.v0",

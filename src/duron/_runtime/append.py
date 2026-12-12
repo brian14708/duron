@@ -7,20 +7,19 @@ from dataclasses import dataclass
 from itertools import pairwise
 from typing import TYPE_CHECKING, cast
 
-from duron._history.encoding import encode_entry
+from duron._history.encoding import encode_log_entry
 from duron.errors import (
     ClaimLostError,
     CorruptLogError,
     PostConflictError,
     StorageError,
 )
-from duron.storage._timeout import write_timeout
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-    from duron._history.entries import Entry
-    from duron.storage._protocol import ClaimToken, Event, EventStore, TerminalState
+    from duron._history.entries import LogEntry
+    from duron.log import ClaimToken, LogStore
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,11 +44,9 @@ class BatchLimits:
 
 @dataclass(slots=True, eq=False)
 class _Group:
-    entries: tuple[Entry, ...]
-    records: tuple[Event, ...]
+    entries: tuple[LogEntry, ...]
     encoded_bytes: int
     receipt: asyncio.Future[tuple[int, ...]]
-    terminal_state: TerminalState | None = None
     started: bool = False
 
 
@@ -58,11 +55,11 @@ class AppendWriter:
 
     def __init__(
         self,
-        backend: EventStore,
+        backend: LogStore,
         run_id: str,
         token: ClaimToken,
         limits: BatchLimits,
-        apply: Callable[[int, Entry], object],
+        apply: Callable[[int, LogEntry], object],
         notify: Callable[[], None],
         abort: Callable[[ClaimLostError | StorageError], None],
     ) -> None:
@@ -84,31 +81,21 @@ class AppendWriter:
         self._closed = False
         self._last_offset: int | None = None
 
-    async def append(
-        self, entries: Sequence[Entry], *, terminal_state: TerminalState | None = None
-    ) -> tuple[int, ...]:
+    async def append(self, entries: Sequence[LogEntry]) -> tuple[int, ...]:
         if not entries:
             return ()
         async with self._admission:
             self.check_open()
             # Only one admission candidate may allocate a snapshot while the
             # queue is full, including when an indivisible group is oversized.
-            records = tuple(encode_entry(entry) for entry in entries)
+            records = tuple(encode_log_entry(entry) for entry in entries)
             # Apply exactly the serialized values, isolated from later mutations
             # without a second Python traversal to deepcopy nested JSON.
-            snapshot = tuple(
-                cast("Entry", json.loads(record.payload)) for record in records
-            )
+            snapshot = tuple(cast("LogEntry", json.loads(record)) for record in records)
             receipt: asyncio.Future[tuple[int, ...]] = (
                 asyncio.get_running_loop().create_future()
             )
-            group = _Group(
-                snapshot,
-                records,
-                sum(len(record.payload) for record in records),
-                receipt,
-                terminal_state,
-            )
+            group = _Group(snapshot, sum(len(record) for record in records), receipt)
             while self._entries and (
                 self._entries + len(snapshot) > self._limits.max_entries
                 or self._bytes + group.encoded_bytes > self._limits.max_bytes
@@ -183,15 +170,12 @@ class AppendWriter:
                     break
                 self.check_open()
                 active = [self._queue.popleft()]
-                # Terminal groups use a distinct atomic storage operation.
-                if active[0].terminal_state is None:
-                    while self._queue and self._queue[0].terminal_state is None:
-                        active.append(self._queue.popleft())
+                while self._queue:
+                    active.append(self._queue.popleft())
                 for group in active:
                     group.started = True
                 entries = [entry for group in active for entry in group.entries]
-                records = [record for group in active for record in group.records]
-                offsets = await self._append_batch(records, active[0].terminal_state)
+                offsets = await self._append_batch(entries)
                 if (
                     len(offsets) != len(entries)
                     or any(type(offset) is not int for offset in offsets)
@@ -237,28 +221,9 @@ class AppendWriter:
                 self._release(group)
             self._queue.clear()
 
-    async def _append_batch(
-        self, records: Sequence[Event], terminal_state: TerminalState | None
-    ) -> tuple[int, ...]:
-        # SQLite can wait five seconds for a writer lock. Local connection and
-        # executor queues pause this budget until storage execution starts.
-        async with write_timeout(6):
-            while True:
-                self.check_open()
-                try:
-                    if terminal_state is not None:
-                        return tuple(
-                            await self._backend.finish(
-                                self._run_id, self._token, records, terminal_state
-                            )
-                        )
-                    return tuple(
-                        await self._backend.append(self._run_id, self._token, records)
-                    )
-                except (ClaimLostError, PostConflictError):
-                    raise
-                except StorageError:
-                    await asyncio.sleep(0.01)
+    async def _append_batch(self, entries: Sequence[LogEntry]) -> tuple[int, ...]:
+        self.check_open()
+        return tuple(await self._backend.append(self._run_id, self._token, entries))
 
     async def close(self) -> None:
         self._closed = True

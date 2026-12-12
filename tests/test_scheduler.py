@@ -11,27 +11,28 @@ from typing import TYPE_CHECKING, assert_type, cast
 import pytest
 
 import duron
-import duron._runtime.host as run_host
 from duron import OutputCursor
-from duron._history.encoding import encode_entry
-from duron._runtime.history import entries as history_entries
 from duron._runtime.history import read_outcome
-from duron._runtime.host import SQLiteScheduler
 from duron._runtime.machine import RunMachine
+from duron.contrib.sqlite import (
+    FailureKind,
+    Run,
+    RunFailedError,
+    RunState,
+    SQLiteScheduler,
+    SQLiteStore,
+    SubmissionConflictError,
+)
 from duron.errors import (
     ApplicationError,
     ContractMismatchError,
-    FailureKind,
     PortClosedError,
     PostConflictError,
     RunCancelledError,
-    RunFailedError,
     RunNotFoundError,
     StorageError,
-    SubmissionConflictError,
     WorkflowDefinitionError,
 )
-from duron.storage import SQLiteStore
 from tests.crash_worker import CrashPorts, unfinished_flow
 from tests.crash_worker import flow as crash_flow
 from tests.helpers import assert_unloaded, crash_process, wait_suspended
@@ -40,9 +41,8 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
 
-    from duron._history.entries import Entry
-    from duron.storage import ClaimToken
-    from duron.storage._protocol import Event, EventReader, InboxMessage, ScheduledRun
+    from duron.contrib.sqlite._protocol import InboxMessage, ScheduledRun
+    from duron.log import ClaimToken, LogEntry
 
 
 class Ports(duron.PortSet):
@@ -63,7 +63,7 @@ async def test_transient_replay_read_failure_retries_without_error_outcome(
         after: int | None = None,
         limit: int = 1024,
         stream_id: str | None = None,
-    ) -> Sequence[tuple[int, Event]]:
+    ) -> Sequence[tuple[int, LogEntry]]:
         if (
             run_id == "transient"
             and limit == 1024
@@ -83,10 +83,10 @@ async def test_transient_replay_read_failure_retries_without_error_outcome(
     async def flow(_ctx: duron.WorkflowContext) -> int:
         return 42
 
-    async with asyncio.timeout(3), duron.SQLiteScheduler(":memory:") as scheduler:
+    async with asyncio.timeout(3), SQLiteScheduler(":memory:") as scheduler:
         run = await scheduler.submit(flow, "transient")
         assert await run.result() == 42
-        assert (await run.status()).state is duron.RunState.SUCCEEDED
+        assert (await run.status()).state is RunState.SUCCEEDED
         outcome = await read_outcome(scheduler._store, run.id)
         assert outcome is not None
         assert "error" not in outcome
@@ -98,17 +98,18 @@ async def test_cancel_history_mismatch_does_not_starve_healthy_jobs() -> None:
     async def flow(_ctx: duron.WorkflowContext) -> int:
         return 42
 
-    async with asyncio.timeout(3), duron.SQLiteScheduler(":memory:") as scheduler:
+    async with asyncio.timeout(3), SQLiteScheduler(":memory:") as scheduler:
         bad = await scheduler.submit(flow.ref, "a-bad")
-        header = encode_entry({
+        header: LogEntry = {
             "id": "different-seed",
             "type": "promise.create",
             "source": "effect",
             "ts": 0,
             "ref": {"name": "other-flow"},
+            "contract": {"name": "other-flow"},
             "args": [],
             "kwargs": {},
-        })
+        }
         await scheduler._store.create(bad.id, header)
         await bad.cancel()
         dispatcher = scheduler._dispatcher
@@ -153,7 +154,7 @@ async def test_cancellation_after_candidate_snapshot_prevents_execution(
         calls.append(True)
         return 42
 
-    async with asyncio.timeout(3), duron.SQLiteScheduler(":memory:") as scheduler:
+    async with asyncio.timeout(3), SQLiteScheduler(":memory:") as scheduler:
         run = await scheduler.submit(flow, "cancelled")
         await captured.wait()
         await run.cancel()
@@ -200,7 +201,7 @@ async def test_cancelled_send_waiter_still_delivers_committed_input(
         await ctx.port(Ports.events).emit(1)
         return await ctx.port(Ports.commands).receive()
 
-    async with asyncio.timeout(3), duron.SQLiteScheduler(":memory:") as scheduler:
+    async with asyncio.timeout(3), SQLiteScheduler(":memory:") as scheduler:
         run = await scheduler.submit(flow, "input")
         assert await anext(run.port(Ports.events).reader()) == 1
         await drained.wait()
@@ -228,13 +229,13 @@ async def test_sqlite_scheduler_blocks_interrupted_effect_on_reopen(
     async def flow(ctx: duron.WorkflowContext, value: int) -> int:
         return value + await ctx.call(wait)
 
-    async def submit(scheduler: duron.Scheduler) -> duron.Run[int]:
+    async def submit(scheduler: SQLiteScheduler) -> Run[int]:
         run = await scheduler.submit(flow, "recover", 1)
-        assert_type(run, duron.Run[int])
+        assert_type(run, Run[int])
         assert_type(run.port(Ports.commands), duron.Sender[int])
         return run
 
-    scheduler = duron.SQLiteScheduler(tmp_path / "lifecycle.db", workflows=[flow])
+    scheduler = SQLiteScheduler(tmp_path / "lifecycle.db", workflows=[flow])
     with pytest.raises(RuntimeError, match="not active"):
         await scheduler.submit(flow, "outside", 1)
     async with scheduler:
@@ -252,11 +253,11 @@ async def test_sqlite_scheduler_blocks_interrupted_effect_on_reopen(
             RunFailedError, match="interrupted before its outcome"
         ) as blocked:
             await asyncio.wait_for(restored.result(), 3)
-        assert (await restored.status()).state is duron.RunState.BLOCKED
+        assert (await restored.status()).state is RunState.BLOCKED
         assert blocked.value.kind is FailureKind.INTERRUPTED_EFFECT
     finish.set()
 
-    transient = duron.SQLiteScheduler(":memory:")
+    transient = SQLiteScheduler(":memory:")
     async with transient:
         assert await (await transient.submit(flow, "transient", 0)).result() == 42
     async with transient:
@@ -280,7 +281,7 @@ async def test_sqlite_scheduler_startup_failure_closes_storage(
         await original_close(self)
         closed.append(self)
 
-    scheduler = duron.SQLiteScheduler(":memory:")
+    scheduler = SQLiteScheduler(":memory:")
     monkeypatch.setattr(SQLiteScheduler, "_job_wake", wake)
     monkeypatch.setattr(SQLiteStore, "close", close)
     with pytest.raises(RuntimeError, match="startup failed"):
@@ -300,7 +301,7 @@ async def test_structured_jobs_inbox_and_history(tmp_path: Path) -> None:
         return base + await ctx.port(Ports.commands).receive()
 
     path = tmp_path / "structured.db"
-    async with duron.SQLiteScheduler(
+    async with SQLiteScheduler(
         path, workflows=[flow], namespace="app", idle_timeout=0.01
     ) as scheduler:
         run = await scheduler.submit(flow, "one", 3)
@@ -341,7 +342,7 @@ async def test_suspended_runs_keep_deadlines_and_cancel_after_restart(
 
     path = tmp_path / "suspended.db"
     async with asyncio.timeout(5):
-        async with duron.SQLiteScheduler(
+        async with SQLiteScheduler(
             path, workflows=[timer, waiting], idle_timeout=0.01
         ) as scheduler:
             store = scheduler._store
@@ -352,12 +353,12 @@ async def test_suspended_runs_keep_deadlines_and_cancel_after_restart(
             await assert_unloaded(store, "timer")
             await assert_unloaded(store, "cancel")
         await asyncio.sleep(0.03)
-        async with duron.SQLiteScheduler(
+        async with SQLiteScheduler(
             path, workflows=[timer, waiting], idle_timeout=0.01
         ) as scheduler:
             store = scheduler._store
             cancelled = await scheduler.open(waiting, "cancel")
-            assert (await cancelled.status()).state is duron.RunState.SUSPENDED
+            assert (await cancelled.status()).state is RunState.SUSPENDED
             await cancelled.cancel()
             with pytest.raises(RunCancelledError):
                 await cancelled.result()
@@ -401,7 +402,7 @@ async def test_inbox_during_suspension_is_not_lost(
 
     async with (
         asyncio.timeout(3),
-        duron.SQLiteScheduler(
+        SQLiteScheduler(
             tmp_path / "suspend.db", workflows=[flow], idle_timeout=0.01
         ) as scheduler,
     ):
@@ -423,15 +424,13 @@ async def test_waiting_runs_do_not_block_dispatch_and_recover(tmp_path: Path) ->
 
     path = tmp_path / "concurrent.db"
     async with asyncio.timeout(10):
-        async with duron.SQLiteScheduler(
-            path, workflows=[waiting, immediate]
-        ) as scheduler:
+        async with SQLiteScheduler(path, workflows=[waiting, immediate]) as scheduler:
             for run_id in ("first", "second"):
                 run = await scheduler.submit(waiting, run_id)
                 assert await anext(run.port(Ports.events).reader()) == 1
             result = await scheduler.submit(immediate, "immediate")
             assert await result.result() == 42
-        async with duron.SQLiteScheduler(path, workflows=[waiting]) as scheduler:
+        async with SQLiteScheduler(path, workflows=[waiting]) as scheduler:
             for run_id in ("first", "second"):
                 run = await scheduler.open(waiting, run_id)
                 await run.port(Ports.commands).send(7)
@@ -461,7 +460,7 @@ async def test_shutdown_during_cleanup_releases_run_claim(
 
     path = tmp_path / "release.db"
     store = SQLiteStore(path)
-    async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+    async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
         run = await scheduler.submit(flow, "result")
         assert await run.result() == 42
         await asyncio.wait_for(releasing.wait(), 3)
@@ -494,7 +493,7 @@ async def test_shutdown_during_acquisition_releases_run_claim(
 
     async with asyncio.timeout(3):
         path = tmp_path / "acquire.db"
-        async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+        async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
             await scheduler.submit(flow, "acquiring")
             await claimed.wait()
             asyncio.get_running_loop().call_soon(finish.set)
@@ -514,25 +513,21 @@ async def test_exclusive_database_ownership_and_namespace_keys(tmp_path: Path) -
         await ctx.port(Ports.events).emit(value)
         return value
 
-    async with duron.SQLiteScheduler(
-        path, workflows=[flow], namespace="commands"
-    ) as first:
+    async with SQLiteScheduler(path, workflows=[flow], namespace="commands") as first:
         with pytest.raises(StorageError, match="already owned"):
-            async with duron.SQLiteScheduler(path, namespace="other"):
+            async with SQLiteScheduler(path, namespace="other"):
                 pass
         one = await first.submit(flow.ref, "other")
         two = await first.open(flow.ref, "other")
         await one.port(Ports.commands).send(7, idempotency_key="seven")
         assert await asyncio.wait_for(two.result(), 3) == 7
         assert [value async for value in two.port(Ports.events)] == [7]
-    async with duron.SQLiteScheduler(path, namespace="other") as other:
+    async with SQLiteScheduler(path, namespace="other") as other:
         cancelled = await other.submit(flow.ref, "other")
         await cancelled.cancel()
         with pytest.raises(RunCancelledError):
             await cancelled.result()
-    async with duron.SQLiteScheduler(
-        path, workflows=[flow], namespace="commands"
-    ) as host:
+    async with SQLiteScheduler(path, workflows=[flow], namespace="commands") as host:
         restored = await host.open(flow, "other")
         assert await restored.result() == 7
         await restored.port(Ports.commands).send(7, idempotency_key="seven")
@@ -543,6 +538,7 @@ async def test_reader_drains_outputs_created_during_terminal_observation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     release = asyncio.Event()
+    read_by_type = SQLiteStore.read_by_type
 
     @duron.effect
     async def barrier(_ctx: duron.EffectContext) -> None:
@@ -553,19 +549,22 @@ async def test_reader_drains_outputs_created_during_terminal_observation(
         await ctx.call(barrier)
         await ctx.port(Ports.events).emit(42)
 
-    async with duron.SQLiteScheduler(":memory:", workflows=[flow]) as scheduler:
+    async with SQLiteScheduler(":memory:", workflows=[flow]) as scheduler:
         run = await scheduler.submit(flow, "outputs")
 
-        async def entries(
-            reader: EventReader, run_id: str, kind: str, key: str | None = None
-        ) -> list[tuple[int, Entry]]:
-            result = await history_entries(reader, run_id, kind, key)
-            if kind == "stream.create" and not result:
+        async def read_streams(
+            self: SQLiteStore,
+            run_id: str,
+            event_type: str,
+            event_key: str | None = None,
+        ) -> Sequence[tuple[int, LogEntry]]:
+            result = await read_by_type(self, run_id, event_type, event_key)
+            if event_type == "stream.create" and not result:
                 release.set()
                 await asyncio.wait_for(run.result(), 3)
             return result
 
-        monkeypatch.setattr(run_host, "entries", entries)
+        monkeypatch.setattr(SQLiteStore, "read_by_type", read_streams)
         values = [value async for value in run.port(Ports.events)]
         assert values == [42]
 
@@ -580,22 +579,22 @@ async def test_candidate_pages_advance_past_unavailable_jobs(tmp_path: Path) -> 
         return 42
 
     path = tmp_path / "pages.db"
-    async with duron.SQLiteScheduler(path, namespace="other") as scheduler:
+    async with SQLiteScheduler(path, namespace="other") as scheduler:
         for i in range(65):
             await scheduler.submit(unavailable, f"unavailable-{i:03}")
         run = await scheduler.open(unavailable, "unavailable-000")
         async with asyncio.timeout(5):
-            while (await run.status()).state is not duron.RunState.BLOCKED:  # ruff: ignore[async-busy-wait]  # Poll public status.
+            while (await run.status()).state is not RunState.BLOCKED:  # ruff: ignore[async-busy-wait]  # Poll public status.
                 await asyncio.sleep(0.01)
-    async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+    async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
         for i in range(65):
             await scheduler.submit(unavailable, f"unavailable-{i:03}")
         run = await scheduler.submit(flow, "z-runnable")
         assert await asyncio.wait_for(run.result(), 5) == 42
-    async with duron.SQLiteScheduler(path, namespace="other") as scheduler:
+    async with SQLiteScheduler(path, namespace="other") as scheduler:
         run = await scheduler.open(unavailable, "unavailable-000")
         async with asyncio.timeout(5):
-            while (await run.status()).state is not duron.RunState.BLOCKED:  # ruff: ignore[async-busy-wait]  # Startup dispatch is asynchronous.
+            while (await run.status()).state is not RunState.BLOCKED:  # ruff: ignore[async-busy-wait]  # Startup dispatch is asynchronous.
                 await asyncio.sleep(0.01)
 
 
@@ -606,10 +605,10 @@ async def test_process_crash_recovers_committed_effect_immediately(
         assert process.stdout is not None
         assert await asyncio.wait_for(process.stdout.readline(), 5) == b"ready\n"
         with pytest.raises(StorageError, match="already owned"):
-            async with duron.SQLiteScheduler(tmp_path / "crash.db"):
+            async with SQLiteScheduler(tmp_path / "crash.db"):
                 pass
 
-    async with duron.SQLiteScheduler(
+    async with SQLiteScheduler(
         tmp_path / "crash.db", workflows=[crash_flow]
     ) as scheduler:
         run = await scheduler.open(crash_flow, "crash")
@@ -624,7 +623,7 @@ async def test_process_crash_blocks_unfinished_effect(tmp_path: Path) -> None:
         assert process.stdout is not None
         assert await asyncio.wait_for(process.stdout.readline(), 5) == b"started\n"
 
-    async with duron.SQLiteScheduler(
+    async with SQLiteScheduler(
         tmp_path / "crash.db", workflows=[unfinished_flow]
     ) as scheduler:
         run = await scheduler.open(unfinished_flow, "unfinished")
@@ -633,7 +632,7 @@ async def test_process_crash_blocks_unfinished_effect(tmp_path: Path) -> None:
         ) as blocked:
             await asyncio.wait_for(run.result(), 5)
         assert blocked.value.kind is FailureKind.INTERRUPTED_EFFECT
-        assert (await run.status()).state is duron.RunState.BLOCKED
+        assert (await run.status()).state is RunState.BLOCKED
     assert (tmp_path / "unfinished-calls").read_text() == "effect\n"
 
 
@@ -652,16 +651,14 @@ async def test_application_cancellation_does_not_stop_scheduling() -> None:
     async def healthy(_ctx: duron.WorkflowContext) -> int:
         return 42
 
-    async with duron.SQLiteScheduler(
-        ":memory:", workflows=[flow, healthy]
-    ) as scheduler:
+    async with SQLiteScheduler(":memory:", workflows=[flow, healthy]) as scheduler:
         for through_effect in (False, True):
             run = await scheduler.submit(
                 flow, str(through_effect), through_effect=through_effect
             )
             with pytest.raises(RunCancelledError):
                 await asyncio.wait_for(run.result(), 3)
-            assert (await run.status()).state is duron.RunState.CANCELLED
+            assert (await run.status()).state is RunState.CANCELLED
         run = await scheduler.submit(healthy, "healthy")
         assert await asyncio.wait_for(run.result(), 3) == 42
 
@@ -682,7 +679,7 @@ async def test_invalid_results_are_final_and_typed_boundaries_reject_values(
         return await ctx.call(broken)
 
     path = tmp_path / "invalid.db"
-    async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+    async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
         run = await scheduler.submit(flow, "invalid")
         with pytest.raises(TypeError, match="declared type"):
             await run.port(Ports.commands).send(cast("int", cast("object", "wrong")))
@@ -690,7 +687,7 @@ async def test_invalid_results_are_final_and_typed_boundaries_reject_values(
         with pytest.raises(ApplicationError, match="declared type") as caught:
             await asyncio.wait_for(run.result(), 3)
         assert caught.value.type_name == "builtins:TypeError"
-    async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+    async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
         run = await scheduler.open(flow, "invalid")
         with pytest.raises(ApplicationError, match="declared type"):
             await run.result()
@@ -705,24 +702,20 @@ async def test_cursors_are_bound_to_persisted_runs(tmp_path: Path) -> None:
         return 4
 
     path = tmp_path / "cursors.db"
-    async with duron.SQLiteScheduler(
-        path, workflows=[flow], namespace="first"
-    ) as scheduler:
+    async with SQLiteScheduler(path, workflows=[flow], namespace="first") as scheduler:
         first = await scheduler.submit(flow, "same")
         assert await first.result() == 4
-    async with duron.SQLiteScheduler(
-        path, workflows=[flow], namespace="second"
-    ) as scheduler:
+    async with SQLiteScheduler(path, workflows=[flow], namespace="second") as scheduler:
         second = await scheduler.submit(flow, "same")
         assert await second.result() == 4
         reader = second.port(Ports.events).reader()
         assert [value async for value in reader] == [0, 1, 2, 3]
         cursor = reader.cursor
-    async with duron.SQLiteScheduler(path, namespace="first") as scheduler:
+    async with SQLiteScheduler(path, namespace="first") as scheduler:
         first = await scheduler.open(flow, "same")
         with pytest.raises(ValueError, match="cursor"):
             first.port(Ports.events).reader(after=cursor)
-    async with duron.SQLiteScheduler(
+    async with SQLiteScheduler(
         tmp_path / "other.db", workflows=[flow], namespace="second"
     ) as scheduler:
         other = await scheduler.submit(flow, "same")
@@ -749,7 +742,7 @@ async def test_unexpected_dispatcher_exit_is_supervised(
     async def flow(_ctx: duron.WorkflowContext) -> int:
         return 42
 
-    async with duron.SQLiteScheduler(":memory:", workflows=[flow]) as scheduler:
+    async with SQLiteScheduler(":memory:", workflows=[flow]) as scheduler:
         run = await scheduler.submit(flow, "supervised")
         assert await asyncio.wait_for(run.result(), 3) == 42
     assert failures == [True]
@@ -791,10 +784,10 @@ async def test_submission_identity_observers_and_terminal_results(
         return await ctx.call(double, sum(values)) + increment
 
     path = tmp_path / "scheduler.db"
-    async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+    async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
         values = [2, 3]
         run = await scheduler.submit(flow, "same", values)
-        assert_type(run, duron.Run[int])
+        assert_type(run, Run[int])
         values.append(100)
         retry = await scheduler.submit(flow, "same", [2, 3], increment=1)
         with pytest.raises(SubmissionConflictError):
@@ -804,8 +797,8 @@ async def test_submission_identity_observers_and_terminal_results(
         with pytest.raises(asyncio.CancelledError):
             await waiter
         assert await asyncio.wait_for(retry.result(), 3) == 11
-        assert (await run.status()).state is duron.RunState.SUCCEEDED
-    async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+        assert (await run.status()).state is RunState.SUCCEEDED
+    async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
         run = await scheduler.open(flow, "same")
         assert await run.result() == 11
         await run.cancel()
@@ -832,9 +825,9 @@ async def test_input_acceptance_recovery_and_output_reconnect(tmp_path: Path) ->
         return first
 
     path = tmp_path / "ports.db"
-    async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+    async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
         run = await scheduler.submit(flow.ref, "ports")
-        assert_type(run, duron.Run[int])
+        assert_type(run, Run[int])
         with pytest.raises(WorkflowDefinitionError, match="undeclared"):
             run.port(Foreign.events)
         sender = run.port(Ports.commands)
@@ -847,7 +840,7 @@ async def test_input_acceptance_recovery_and_output_reconnect(tmp_path: Path) ->
         reader = run.port(Ports.events).reader()
         assert await anext(reader) == 3
         cursor = reader.cursor
-    async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+    async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
         run = await scheduler.open(flow.ref, "ports")
         assert await asyncio.wait_for(run.result(), 3) == 3
         assert [
@@ -892,15 +885,15 @@ async def test_unknown_contract_blocks_until_registered_and_cancel_cleans_up(
         return await ctx.call(wait, value)
 
     path = tmp_path / "shared.db"
-    async with duron.SQLiteScheduler(path, workflows=[]) as scheduler:
+    async with SQLiteScheduler(path, workflows=[]) as scheduler:
         run = await scheduler.submit(reference, "blocked", 7)
         for _ in range(100):
-            if (await run.status()).state is duron.RunState.BLOCKED:
+            if (await run.status()).state is RunState.BLOCKED:
                 break
             await asyncio.sleep(0.01)
-        assert (await run.status()).state is duron.RunState.BLOCKED
+        assert (await run.status()).state is RunState.BLOCKED
         assert (await run.status()).detail == "implementation unavailable"
-    async with duron.SQLiteScheduler(path, workflows=[implementation]) as scheduler:
+    async with SQLiteScheduler(path, workflows=[implementation]) as scheduler:
         run = await scheduler.open(reference, "blocked")
         await scheduler.submit(implementation, "blocked", 7)
         await asyncio.wait_for(started.wait(), 3)
@@ -920,9 +913,7 @@ async def test_schema_mismatch_is_explicit() -> None:
     async def incompatible(_ctx: duron.WorkflowContext, value: str) -> int:
         raise AssertionError(value)
 
-    async with duron.SQLiteScheduler(
-        ":memory:", workflows=[implementation]
-    ) as scheduler:
+    async with SQLiteScheduler(":memory:", workflows=[implementation]) as scheduler:
         with pytest.raises(ContractMismatchError):
             await scheduler.submit(incompatible, "bad", "text")
 
@@ -939,20 +930,20 @@ async def test_queued_cancellation_and_terminal_failure_are_final(
         raise ValueError(msg)
 
     path = tmp_path / "cancel.db"
-    async with duron.SQLiteScheduler(path, workflows=[]) as scheduler:
+    async with SQLiteScheduler(path, workflows=[]) as scheduler:
         run = await scheduler.submit(flow.ref, "cancelled")
         await run.cancel()
         with pytest.raises(RunCancelledError):
             await run.result()
     assert calls == []
-    async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+    async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
         run = await scheduler.submit(flow.ref, "failure")
         with pytest.raises(ApplicationError, match="business failure"):
             await asyncio.wait_for(run.result(), 3)
         await run.cancel()
         with pytest.raises(ApplicationError, match="business failure"):
             await run.result()
-    async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+    async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
         run = await scheduler.open(flow.ref, "failure")
         with pytest.raises(ApplicationError, match="business failure"):
             await run.result()
@@ -984,13 +975,13 @@ async def test_job_failures_are_typed_and_retried_by_kind(
     async def flow(_ctx: duron.WorkflowContext) -> int:
         return 1
 
-    async with duron.SQLiteScheduler(":memory:", workflows=[flow]) as scheduler:
+    async with SQLiteScheduler(":memory:", workflows=[flow]) as scheduler:
         run = await scheduler.submit(flow, "failing")
         with pytest.raises(RunFailedError) as caught:
             await asyncio.wait_for(run.result(), 5)
         assert caught.value.kind is kind
         assert len(loads) == attempts
-        assert (await run.status()).state is duron.RunState.FAILED
+        assert (await run.status()).state is RunState.FAILED
         with pytest.raises(RunFailedError) as output_failure:
             await asyncio.wait_for(anext(run.port(Ports.events).reader()), 3)
         assert output_failure.value.kind is kind
@@ -1009,7 +1000,7 @@ async def test_registration_wakes_blocked_run_and_drains_delivery_batches(
 
     async with (
         asyncio.timeout(5),
-        duron.SQLiteScheduler(tmp_path / "batches.db") as scheduler,
+        SQLiteScheduler(tmp_path / "batches.db") as scheduler,
     ):
         run = await scheduler.submit(flow.ref, "batch")
         with pytest.raises(RunFailedError):

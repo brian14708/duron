@@ -48,7 +48,7 @@ from duron.errors import (
     InvalidHandleError,
     WorkflowDefinitionError,
 )
-from duron.storage._protocol import validate_id
+from duron.log import validate_id
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -469,8 +469,10 @@ def _validate_references(
 class EffectRegistry:
     """Run-local registrations and per-effect dispatch routing."""
 
-    def __init__(self) -> None:
-        self._default_executor = AsyncExecutor()
+    def __init__(self, default_executor: Executor | None = None) -> None:
+        self._default_executor = (
+            AsyncExecutor() if default_executor is None else default_executor
+        )
         self._registrations: dict[str, Registration] = {}
         self._executors: dict[str, Executor] = {}
 

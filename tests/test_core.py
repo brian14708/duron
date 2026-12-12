@@ -8,6 +8,7 @@ import pytest
 
 import duron
 from duron.codec import JSONValue
+from duron.contrib.sqlite import SQLiteScheduler
 from duron.errors import ApplicationError, PortClosedError
 from duron.execution import AsyncExecutor
 from tests.helpers import execute
@@ -18,7 +19,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from duron.execution import Invocation
-    from duron.storage import EventStore
+    from duron.log import LogStore
 
 
 class ProducerPorts(duron.PortSet):
@@ -28,10 +29,10 @@ class ProducerPorts(duron.PortSet):
 async def test_native_annotations_and_task_groups_recover(tmp_path: Path) -> None:
     flow = define_grouped_workflow()
     path = tmp_path / "task-group.db"
-    async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+    async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
         run = await scheduler.submit(flow, "grouped", {"value": 10})
         assert await anext(run.port(ModernPorts.ready).reader()) == 42
-    async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+    async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
         run = await scheduler.open(flow.ref, "grouped")
         await run.port(ModernPorts.finish).send(True)
         assert await run.result() == 42
@@ -73,12 +74,12 @@ async def test_effect_replay_preserves_time_randomness_and_typed_dependencies(
         return snapshot
 
     path = tmp_path / "replay.db"
-    async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+    async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
         run = await scheduler.submit(flow, "replay")
         assert await anext(run.port(Ports.ready).reader()) is True
     first = observed[0]
     multiplier = 3
-    async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+    async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
         run = await scheduler.open(flow, "replay")
         await run.port(Ports.finish).send(True)
         assert await run.result() == first
@@ -87,9 +88,7 @@ async def test_effect_replay_preserves_time_randomness_and_typed_dependencies(
     assert sorted(calls) == [2, 3]
 
 
-async def test_async_executor_subclass_runs_registered_body(
-    backend: EventStore,
-) -> None:
+async def test_async_executor_subclass_runs_registered_body(backend: LogStore) -> None:
     calls: list[int] = []
     local_calls: list[int] = []
 
@@ -158,10 +157,10 @@ async def test_application_errors_survive_replay(tmp_path: Path) -> None:
         raise error
 
     path = tmp_path / "errors.db"
-    async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+    async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
         run = await scheduler.submit(flow, "errors")
         assert await anext(run.port(Ports.ready).reader()) is True
-    async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+    async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
         run = await scheduler.open(flow, "errors")
         await run.port(Ports.finish).send(True)
         with pytest.raises(ApplicationError, match="business failure") as caught:
@@ -173,9 +172,7 @@ async def test_application_errors_survive_replay(tmp_path: Path) -> None:
     assert calls == [True]
 
 
-async def test_cyclic_exception_arguments_are_not_persisted(
-    backend: EventStore,
-) -> None:
+async def test_cyclic_exception_arguments_are_not_persisted(backend: LogStore) -> None:
     @duron.effect
     async def fail(_ctx: duron.EffectContext) -> None:
         value: list[object] = []
@@ -192,7 +189,7 @@ async def test_cyclic_exception_arguments_are_not_persisted(
 
 
 async def test_stream_readers_cross_prefetch_boundaries_with_independent_cursors(
-    backend: EventStore,
+    backend: LogStore,
 ) -> None:
     calls: list[bool] = []
 
@@ -251,11 +248,11 @@ async def test_replay_uses_names_without_fingerprinting_code(tmp_path: Path) -> 
         return flow
 
     path = tmp_path / "names.db"
-    async with duron.SQLiteScheduler(path, workflows=[define(original)]) as scheduler:
+    async with SQLiteScheduler(path, workflows=[define(original)]) as scheduler:
         run = await scheduler.submit(define(original).ref, "named", 1)
         assert await anext(run.port(Ports.ready).reader()) == 2
     replacement = define(changed)
-    async with duron.SQLiteScheduler(path, workflows=[replacement]) as scheduler:
+    async with SQLiteScheduler(path, workflows=[replacement]) as scheduler:
         run = await scheduler.open(replacement, "named")
         await run.port(Ports.finish).send(True)
         assert await run.result() == 2
@@ -281,9 +278,7 @@ async def test_nonblocking_input_distinguishes_empty_from_closed(
             await ctx.port(ClosurePorts.incoming).receive_many(wait=False)
         return value
 
-    async with duron.SQLiteScheduler(
-        tmp_path / "closure.db", workflows=[flow]
-    ) as scheduler:
+    async with SQLiteScheduler(tmp_path / "closure.db", workflows=[flow]) as scheduler:
         active = await scheduler.submit(flow.ref, "input-closure")
         assert await anext(active.port(ClosurePorts.ready).reader()) == []
         await active.port(ClosurePorts.incoming).send(7)

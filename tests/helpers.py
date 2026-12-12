@@ -10,10 +10,10 @@ from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, cast
 from typing_extensions import ParamSpec, TypeVar
 
-from duron._api.run import Run, RunState
 from duron._execution.errors import decode_error
 from duron._runtime.history import read_outcome
 from duron._runtime.machine import RunMachine
+from duron.contrib.sqlite import Run, RunState
 from duron.errors import ClaimBusyError
 
 if TYPE_CHECKING:
@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
     from duron._api.workflow import Workflow
     from duron.codec import JSONValue, TypeHint
-    from duron.storage import EventStore
+    from duron.log import LogStore
 
 
 _P = ParamSpec("_P")
@@ -50,7 +50,7 @@ async def wait_suspended(run: Run[_T]) -> None:
             await asyncio.sleep(0.002)
 
 
-async def assert_unloaded(store: EventStore, run_id: str) -> None:
+async def assert_unloaded(store: LogStore, run_id: str) -> None:
     async with asyncio.timeout(3):
         while True:
             try:
@@ -68,7 +68,7 @@ async def _no_deliveries(_execution: RunMachine[_T]) -> None:
 
 async def execute(
     workflow: Workflow[_P, _T],
-    store: EventStore,
+    store: LogStore,
     run_id: str,
     *args: _P.args,
     **kwargs: _P.kwargs,

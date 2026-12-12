@@ -7,13 +7,14 @@ import pytest
 
 import duron
 from duron._runtime.context import read_inputs
+from duron.contrib.sqlite import Run, SQLiteScheduler
 from duron.errors import ApplicationError, PortClosedError
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from duron.codec import JSONValue
-    from duron.storage import EventStore
+    from duron.log import LogStore
 
 
 class Ports(duron.PortSet):
@@ -48,18 +49,14 @@ async def test_select_preserves_losing_messages_and_replays(tmp_path: Path) -> N
         await ctx.port(Ports.left).receive()
         return [first.value, second.value]
 
-    async with duron.SQLiteScheduler(
-        tmp_path / "select.db", workflows=[flow]
-    ) as scheduler:
+    async with SQLiteScheduler(tmp_path / "select.db", workflows=[flow]) as scheduler:
         run = await scheduler.submit(flow.ref, "selection")
-        _ = assert_type(run, duron.Run[list[int | None]])
+        _ = assert_type(run, Run[list[int | None]])
         await run.port(Ports.left).send(1)
         await run.port(Ports.right).send(2)
         await run.port(Ports.right).close()
         assert await anext(run.port(Ports.ready).reader())
-    async with duron.SQLiteScheduler(
-        tmp_path / "select.db", workflows=[flow]
-    ) as scheduler:
+    async with SQLiteScheduler(tmp_path / "select.db", workflows=[flow]) as scheduler:
         run = await scheduler.open(flow, "selection")
         await run.port(Ports.left).send(3)
         assert await asyncio.wait_for(run.result(), 5) == [1, 2]
@@ -101,9 +98,7 @@ async def test_select_completion_failure_and_cancellation_cleanup(
         value = await ctx.port(Ports.left).receive()
         return [selected.value, value]
 
-    async with duron.SQLiteScheduler(
-        tmp_path / "cleanup.db", workflows=[flow]
-    ) as scheduler:
+    async with SQLiteScheduler(tmp_path / "cleanup.db", workflows=[flow]) as scheduler:
         run = await scheduler.submit(flow.ref, "cleanup")
         assert await asyncio.wait_for(anext(run.port(Ports.ready).reader()), 5)
         await run.port(Ports.left).send(7)
@@ -125,7 +120,7 @@ async def test_select_timeout_keeps_original_deadline_after_suspension(
     observed = asyncio.Event()
 
     async def observe(
-        store: EventStore, run_id: str, port: str, after: int, *, limit: int = 1024
+        store: LogStore, run_id: str, port: str, after: int, *, limit: int = 1024
     ) -> list[tuple[int, JSONValue, bool]]:
         result = await read_inputs(store, run_id, port, after, limit=limit)
         observed.set()
@@ -138,13 +133,13 @@ async def test_select_timeout_keeps_original_deadline_after_suspension(
         choice = await ctx.select(input=ctx.port(Ports.left), timeout=0.05)
         return choice.name
 
-    async with duron.SQLiteScheduler(
+    async with SQLiteScheduler(
         tmp_path / "deadline.db", workflows=[flow], idle_timeout=0.01
     ) as scheduler:
         await scheduler.submit(flow.ref, "deadline")
         await asyncio.wait_for(observed.wait(), 5)
     await asyncio.sleep(0.1)
-    async with duron.SQLiteScheduler(
+    async with SQLiteScheduler(
         tmp_path / "deadline.db", workflows=[flow], idle_timeout=0.01
     ) as scheduler:
         run = await scheduler.open(flow.ref, "deadline")

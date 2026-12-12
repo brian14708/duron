@@ -6,7 +6,9 @@
 Duron runs durable async Python workflows. A workflow coordinates work through
 Duron's context; effects perform external I/O and other nondeterministic work.
 Duron records operations and their outcomes so a workflow can replay them after
-a restart and continue unfinished work.
+a restart and continue unfinished work. Use it as the execution layer for your
+own durable workflow host with a log store, scheduler, and effect executor of
+your choice.
 
 Requires Python 3.11 or later. Tested on CPython 3.11 through 3.15.
 
@@ -20,6 +22,7 @@ uv pip install duron
 import asyncio
 
 import duron
+from duron.contrib.sqlite import SQLiteStore
 
 
 @duron.effect
@@ -35,9 +38,12 @@ async def hello(ctx: duron.WorkflowContext, name: str) -> str:
 
 
 async def main() -> None:
-    async with duron.SQLiteScheduler("duron.db", workflows=[hello]) as scheduler:
-        run = await scheduler.submit(hello, "hello-alice", "Alice")
-        print(await run.result())
+    async with SQLiteStore("duron.db") as store:
+        engine = duron.Engine(store)
+        async with await engine.start(hello, "hello-alice", "Alice") as session:
+            result = await session.run()
+            assert isinstance(result, duron.Completed)
+            print(result.result)
 
 
 asyncio.run(main())
@@ -45,14 +51,14 @@ asyncio.run(main())
 
 Run this example again with the same database to read the recorded greeting
 without calling the effect again. The run ID, `"hello-alice"`, identifies one
-invocation: submitting the same workflow and arguments with that ID returns
-the existing run.
+invocation. Starting it again with the same workflow and arguments opens the
+existing run.
 
 ## Restart and recover
 
-Register workflow implementations with `workflows=[hello]` so the scheduler can
-recover unfinished runs when it opens the database. You do not need to submit
-those runs again.
+`duron.Engine` starts and resumes one run against a `LogStore`. The optional
+`duron.contrib.sqlite` package provides `SQLiteScheduler` for applications that
+want built-in job admission and local dispatch.
 
 `SQLiteScheduler` owns its database file exclusively. Use one active scheduler
 per file; close it before another process opens the same database. After a

@@ -7,41 +7,31 @@ import json
 import sqlite3
 import sys
 import threading
-import time
 import uuid
 import weakref
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Self, TypeVar, cast
+from typing import TYPE_CHECKING, Self, TypeVar
 from typing_extensions import override
 
+from duron._history.encoding import decode_log_entry, encode_log_entry
 from duron._tasks import finish_task
+from duron.contrib.sqlite._jobs import SQLiteJobs
 from duron.errors import ClaimBusyError, ClaimLostError, PostConflictError, StorageError
-from duron.storage._jobs import SQLiteJobs
-from duron.storage._protocol import ClaimToken, Event, validate_id
-from duron.storage._timeout import pause_write_timeout
+from duron.log import ClaimToken, LogEntry, validate_id
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Generator, Sequence
     from types import TracebackType
 
-    from duron.storage._protocol import ScheduledRun, TerminalState
+    from duron.contrib.sqlite._protocol import ScheduledRun
 
 _R = TypeVar("_R")
 
 
-def _sql_payload(payload: bytes) -> str | bytes:
-    try:
-        return payload.decode("utf-8")
-    except UnicodeDecodeError:
-        return payload
-
-
-def _event_row(row: tuple[int, str, str | bytes, str | None]) -> tuple[int, Event]:
-    offset, id_, payload, stream_id = row
-    return offset, Event(
-        id_, payload.encode("utf-8") if isinstance(payload, str) else payload, stream_id
-    )
+def _entry_row(row: tuple[int, str]) -> tuple[int, LogEntry]:
+    offset, data = row
+    return offset, decode_log_entry(data.encode(), offset)
 
 
 def _validate_stream_id(stream_id: object) -> None:
@@ -60,21 +50,12 @@ def _validate_read(after: int | None, limit: int, stream_id: str | None) -> None
     _validate_stream_id(stream_id)
 
 
-def _validate_records(records: Sequence[Event]) -> tuple[Event, ...]:
-    snapshot = tuple(records)
-    for record in snapshot:
-        if not isinstance(cast("object", record), Event):
-            msg = "records must contain Event values"
-            raise TypeError(msg)
-        if not isinstance(cast("object", record.id), str) or not record.id:
-            msg = "history record id must be nonempty"
-            raise ValueError(msg)
-        if not isinstance(cast("object", record.payload), bytes):
-            msg = "history record payload must be bytes"
-            raise TypeError(msg)
-        _validate_stream_id(record.stream_id)
-    if len({record.id for record in snapshot}) != len(snapshot):
-        msg = "history record ids must be unique within a batch"
+def _encode_entries(entries: Sequence[LogEntry]) -> tuple[tuple[str, str], ...]:
+    snapshot = tuple(
+        (entry["id"], encode_log_entry(entry).decode()) for entry in entries
+    )
+    if len({entry_id for entry_id, _ in snapshot}) != len(snapshot):
+        msg = "log entry IDs must be unique within a batch"
         raise StorageError(msg)
     return snapshot
 
@@ -122,7 +103,6 @@ class SQLiteStore(SQLiteJobs):
             weakref.WeakValueDictionary()
         )
         self._operations = asyncio.Lock()
-        self._report_slots = asyncio.Semaphore(256)
         self._loop: asyncio.AbstractEventLoop | None = None
         self._claims: dict[str, ClaimToken] = {}
         self._entered = False
@@ -212,9 +192,9 @@ class SQLiteStore(SQLiteJobs):
                 self._conn = None
                 self._claims.clear()
 
-    async def create(self, run_id: str, header: Event) -> bool:
+    async def create(self, run_id: str, entry: LogEntry) -> bool:
         validate_id(run_id, "run_id")
-        _validate_records((header,))
+        data = encode_log_entry(entry).decode()
 
         def create(conn: sqlite3.Connection) -> bool:
             if conn.execute(
@@ -223,15 +203,8 @@ class SQLiteStore(SQLiteJobs):
             ).fetchone():
                 return False
             conn.execute(
-                "INSERT INTO log_entries (namespace, run_id, id, stream_id, data) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (
-                    self._namespace,
-                    run_id,
-                    header.id,
-                    header.stream_id,
-                    _sql_payload(header.payload),
-                ),
+                "INSERT INTO log_entries (namespace, run_id, data) VALUES (?, ?, ?)",
+                (self._namespace, run_id, data),
             )
             return True
 
@@ -240,12 +213,8 @@ class SQLiteStore(SQLiteJobs):
     @staticmethod
     def _initialize(conn: sqlite3.Connection) -> None:
         version = conn.execute("PRAGMA user_version").fetchone()[0]
-        if version == 2026102003:
+        if version == 2026121201:
             conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_inbox_close "
-                "ON inbox (namespace, run_id, port) WHERE kind = 'close'"
-            )
             return
         if (
             version != 0
@@ -261,23 +230,28 @@ class SQLiteStore(SQLiteJobs):
             BEGIN IMMEDIATE;
             CREATE TABLE IF NOT EXISTS log_entries (
                 offset INTEGER PRIMARY KEY,
-                namespace TEXT NOT NULL, run_id TEXT NOT NULL, id TEXT NOT NULL,
-                stream_id TEXT, data TEXT NOT NULL,
-                event_type TEXT GENERATED ALWAYS AS (
-                    CASE WHEN json_valid(CAST(data AS TEXT))
-                    THEN json_extract(CAST(data AS TEXT), '$.type') END
-                ) STORED,
+                namespace TEXT NOT NULL, run_id TEXT NOT NULL,
+                data TEXT NOT NULL CHECK(json_valid(data)),
+                id TEXT GENERATED ALWAYS AS (json_extract(data, '$.id'))
+                    VIRTUAL NOT NULL,
+                event_type TEXT GENERATED ALWAYS AS (json_extract(data, '$.type'))
+                    VIRTUAL,
                 event_key TEXT GENERATED ALWAYS AS (
-                    CASE WHEN json_valid(CAST(data AS TEXT)) THEN CASE
-                        json_extract(CAST(data AS TEXT), '$.type')
-                        WHEN 'stream.create' THEN
-                            json_extract(CAST(data AS TEXT), '$.name')
-                        WHEN 'promise.complete' THEN
-                            json_extract(CAST(data AS TEXT), '$.promise_id')
+                    CASE json_extract(data, '$.type')
+                        WHEN 'stream.create' THEN json_extract(data, '$.name')
+                        WHEN 'promise.complete' THEN json_extract(data, '$.promise_id')
+                        WHEN 'input.accept' THEN json_extract(data, '$.port')
+                    END
+                ) VIRTUAL,
+                stream_id TEXT GENERATED ALWAYS AS (
+                    CASE json_extract(data, '$.type')
                         WHEN 'input.accept' THEN
-                            json_extract(CAST(data AS TEXT), '$.port')
-                        END END
-                ) STORED,
+                            '__input__:' || json_extract(data, '$.port')
+                        WHEN 'stream.create' THEN json_extract(data, '$.id')
+                        WHEN 'stream.emit' THEN json_extract(data, '$.stream_id')
+                        WHEN 'stream.complete' THEN json_extract(data, '$.stream_id')
+                    END
+                ) VIRTUAL,
                 UNIQUE (namespace, run_id, id)
             );
             CREATE INDEX IF NOT EXISTS idx_history_event
@@ -342,7 +316,23 @@ class SQLiteStore(SQLiteJobs):
                 DELETE FROM inbox
                 WHERE namespace = NEW.namespace AND run_id = NEW.run_id;
             END;
-            PRAGMA user_version=2026102003;
+            CREATE TRIGGER IF NOT EXISTS complete_job
+                AFTER INSERT ON log_entries
+                WHEN NEW.event_type = 'promise.complete'
+                BEGIN
+                    UPDATE jobs SET state = CASE
+                        WHEN json_extract(NEW.data, '$.error.cancelled') = 1
+                            THEN 'cancelled'
+                        WHEN json_type(NEW.data, '$.error') IS NOT NULL THEN 'failed'
+                        ELSE 'succeeded'
+                    END,
+                    error = NULL, error_kind = NULL, retry_at = NULL,
+                    updated_at = CAST(strftime('%s', 'now') AS REAL)
+                    WHERE namespace = NEW.namespace AND run_id = NEW.run_id
+                    AND seed = NEW.event_key
+                    AND state NOT IN ('succeeded', 'failed', 'cancelled');
+                END;
+            PRAGMA user_version=2026121201;
             COMMIT;
         """)
 
@@ -430,26 +420,16 @@ class SQLiteStore(SQLiteJobs):
     async def _offload(self, operation: Callable[[], _R]) -> _R:
         # Serialize before entering the thread pool; SQLite has one connection.
         # Keep the slot until an offloaded operation has actually finished.
-        with pause_write_timeout():
-            await self._operations.acquire()
+        await self._operations.acquire()
         try:
-            # The default executor can also have unrelated work queued. Start
-            # the write budget when its thread actually begins execution.
-            with pause_write_timeout() as resume:
-                loop = asyncio.get_running_loop()
-
-                def execute() -> _R:
-                    if resume is not None:
-                        loop.call_soon_threadsafe(resume, loop.time())
-                    return operation()
-
-                context = contextvars.copy_context()
-                pending = loop.run_in_executor(None, context.run, execute)
-                try:
-                    return await asyncio.shield(pending)
-                except asyncio.CancelledError:
-                    await finish_task(pending)
-                    raise
+            loop = asyncio.get_running_loop()
+            context = contextvars.copy_context()
+            pending = loop.run_in_executor(None, context.run, operation)
+            try:
+                return await asyncio.shield(pending)
+            except asyncio.CancelledError:
+                await finish_task(pending)
+                raise
         finally:
             self._operations.release()
 
@@ -481,88 +461,66 @@ class SQLiteStore(SQLiteJobs):
         conn: sqlite3.Connection,
         run_id: str,
         token: ClaimToken,
-        records: Sequence[Event],
+        entries: Sequence[tuple[str, str]],
     ) -> list[int]:
         if self._claims.get(run_id) != token:
             msg = "invalid claim token for run"
             raise ClaimLostError(msg)
         existing = conn.execute(
-            "SELECT id, offset FROM log_entries WHERE namespace = ? "
+            "SELECT id, offset, data FROM log_entries WHERE namespace = ? "
             "AND run_id = ? AND id IN (SELECT value FROM json_each(?))",
-            (self._namespace, run_id, json.dumps([record.id for record in records])),
+            (
+                self._namespace,
+                run_id,
+                json.dumps([entry_id for entry_id, _ in entries]),
+            ),
         ).fetchall()
         if existing:
-            if len(existing) != len(records):
-                msg = "append retry contains only some committed event IDs"
+            if len(existing) != len(entries):
+                msg = "append retry contains only some committed log entry IDs"
                 raise PostConflictError(msg)
-            offsets_by_id = {row[0]: row[1] for row in existing}
-            return [offsets_by_id[record.id] for record in records]
+            by_id = {entry_id: (offset, data) for entry_id, offset, data in existing}
+            if any(by_id[entry_id][1] != data for entry_id, data in entries):
+                msg = "log entry ID was reused with different content"
+                raise PostConflictError(msg)
+            return [by_id[entry_id][0] for entry_id, _ in entries]
         offsets: list[int] = []
-        for record in records:
+        for _, data in entries:
             cursor = conn.execute(
-                "INSERT INTO log_entries "
-                "(namespace, run_id, id, stream_id, data) VALUES (?, ?, ?, ?, ?)",
-                (
-                    self._namespace,
-                    run_id,
-                    record.id,
-                    record.stream_id,
-                    _sql_payload(record.payload),
-                ),
+                "INSERT INTO log_entries (namespace, run_id, data) VALUES (?, ?, ?)",
+                (self._namespace, run_id, data),
             )
             assert cursor.lastrowid is not None
             offsets.append(cursor.lastrowid)
         return offsets
 
     async def append(
-        self, run_id: str, token: ClaimToken, records: Sequence[Event]
+        self, run_id: str, token: ClaimToken, entries: Sequence[LogEntry]
     ) -> Sequence[int]:
         run_key = validate_id(run_id, "run_id")
-        snapshot = _validate_records(records)
+        snapshot = _encode_entries(entries)
         return await self._run(
             lambda conn: self._append(conn, run_key, token, snapshot),
             write=True,
             run_id=run_key,
+            status_changed=any(
+                entry["type"] == "promise.complete" for entry in entries
+            ),
         )
 
-    async def finish(
-        self,
-        run_id: str,
-        token: ClaimToken,
-        records: Sequence[Event],
-        state: TerminalState,
-    ) -> Sequence[int]:
+    async def read_entry(
+        self, run_id: str, entry_id: str
+    ) -> tuple[int, LogEntry] | None:
         run_key = validate_id(run_id, "run_id")
-        snapshot = _validate_records(records)
-        if state not in {"succeeded", "failed", "cancelled"} or not snapshot:
-            msg = "finish requires final events and a terminal job state"
-            raise ValueError(msg)
+        entry_key = validate_id(entry_id, "entry_id")
 
-        def finish(conn: sqlite3.Connection) -> list[int]:
-            offsets = self._append(conn, run_key, token, snapshot)
-            conn.execute(
-                "UPDATE jobs SET state = ?, error = NULL, error_kind = NULL, "
-                "retry_at = NULL, updated_at = ? WHERE namespace = ? AND run_id = ? "
-                "AND state NOT IN ('succeeded', 'failed', 'cancelled')",
-                (state, time.time(), self._namespace, run_key),
-            )
-            return offsets
-
-        return await self._run(finish, write=True, run_id=run_key, status_changed=True)
-
-    async def read_event(self, run_id: str, event_id: str) -> tuple[int, Event] | None:
-        run_key = validate_id(run_id, "run_id")
-        record_key = validate_id(event_id, "event_id")
-
-        def select(conn: sqlite3.Connection) -> tuple[int, Event] | None:
+        def select(conn: sqlite3.Connection) -> tuple[int, LogEntry] | None:
             row = conn.execute(
-                "SELECT offset, id, data, stream_id FROM log_entries "
+                "SELECT offset, data FROM log_entries "
                 "WHERE namespace = ? AND run_id = ? AND id = ?",
-                (self._namespace, run_key, record_key),
+                (self._namespace, run_key, entry_key),
             ).fetchone()
-            if row is None:
-                return None
-            return _event_row(row)
+            return _entry_row(row) if row is not None else None
 
         return await self._run(select)
 
@@ -573,13 +531,13 @@ class SQLiteStore(SQLiteJobs):
         after: int | None = None,
         limit: int = 1024,
         stream_id: str | None = None,
-    ) -> Sequence[tuple[int, Event]]:
+    ) -> Sequence[tuple[int, LogEntry]]:
         run_key = validate_id(run_id, "run_id")
         _validate_read(after, limit, stream_id)
 
-        def read(conn: sqlite3.Connection) -> list[tuple[int, Event]]:
+        def read(conn: sqlite3.Connection) -> list[tuple[int, LogEntry]]:
             query = (
-                "SELECT offset, id, data, stream_id FROM log_entries "
+                "SELECT offset, data FROM log_entries "
                 "WHERE namespace = ? AND run_id = ? "
             )
             params: list[str | int] = [self._namespace, run_key]
@@ -591,13 +549,13 @@ class SQLiteStore(SQLiteJobs):
                 params.append(after)
             params.append(limit)
             rows = conn.execute(query + "ORDER BY offset LIMIT ?", params).fetchall()
-            return [_event_row(row) for row in rows]
+            return [_entry_row(row) for row in rows]
 
         return await self._run(read)
 
     async def read_by_type(
         self, run_id: str, event_type: str, event_key: str | None = None
-    ) -> Sequence[tuple[int, Event]]:
+    ) -> Sequence[tuple[int, LogEntry]]:
         """Read indexed history entries without exposing SQLite internals.
 
         Returns:
@@ -614,9 +572,9 @@ class SQLiteStore(SQLiteJobs):
         run_id: str,
         event_type: str,
         event_key: str | None,
-    ) -> list[tuple[int, Event]]:
+    ) -> list[tuple[int, LogEntry]]:
         query = (
-            "SELECT offset,id,data,stream_id FROM log_entries "
+            "SELECT offset, data FROM log_entries "
             "WHERE namespace=? AND run_id=? AND event_type=?"
         )
         params: list[str | None] = [self._namespace, run_id, event_type]
@@ -625,25 +583,29 @@ class SQLiteStore(SQLiteJobs):
             params.append(event_key)
 
         rows = conn.execute(query + " ORDER BY offset", params).fetchall()
-        return [_event_row(row) for row in rows]
+        return [_entry_row(row) for row in rows]
 
     async def _read_observation(
         self, run_id: str
-    ) -> tuple[ScheduledRun, tuple[int, Event] | None, Sequence[tuple[int, Event]]]:
+    ) -> tuple[
+        ScheduledRun, tuple[int, LogEntry] | None, Sequence[tuple[int, LogEntry]]
+    ]:
         def select(
             conn: sqlite3.Connection,
-        ) -> tuple[ScheduledRun, tuple[int, Event] | None, Sequence[tuple[int, Event]]]:
+        ) -> tuple[
+            ScheduledRun, tuple[int, LogEntry] | None, Sequence[tuple[int, LogEntry]]
+        ]:
             job = self._get_job(conn, self._namespace, run_id)
             row = conn.execute(
-                "SELECT offset, id, data, stream_id FROM log_entries "
+                "SELECT offset, data FROM log_entries "
                 "WHERE namespace = ? AND run_id = ? ORDER BY offset LIMIT 1",
                 (self._namespace, run_id),
             ).fetchone()
             if row is None:
                 return job, None, ()
-            header = _event_row(row)
+            header = _entry_row(row)
             outcomes = self._read_by_type(
-                conn, run_id, "promise.complete", header[1].id
+                conn, run_id, "promise.complete", header[1]["id"]
             )
             return job, header, outcomes
 

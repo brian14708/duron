@@ -27,12 +27,28 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Container
     from contextlib import AbstractAsyncContextManager
 
-    from duron._api.run import OutputCursor
     from duron._hints import TypeHint
 
 _T = TypeVar("_T")
 _T_co = TypeVar("_T_co", covariant=True)
 _T_contra = TypeVar("_T_contra", contravariant=True)
+
+
+@dataclass(frozen=True, slots=True)
+class OutputCursor:
+    """Position in one persisted output stream."""
+
+    stream: str
+    offset: int
+
+    def __post_init__(self) -> None:
+        if not self.stream:
+            msg = "output cursor stream must be a nonempty identity"
+            raise ValueError(msg)
+        if self.offset < 0:
+            msg = "output cursor offset must be a non-negative integer"
+            raise ValueError(msg)
+
 
 __all__ = ("_check_port", "_stream_name_for_port", "_utc_from_us", "_validate_port_set")
 

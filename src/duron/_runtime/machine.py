@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import functools
 import inspect
+import json
 import sys
 import time
 from dataclasses import replace
@@ -21,7 +22,7 @@ from duron._execution.models import (
     direction_claims_channel,
 )
 from duron._execution.registration import event_arguments
-from duron._history.encoding import decode_record, encode_entry, iter_entries, random_id
+from duron._history.encoding import iter_entries, random_id
 from duron._history.entries import CorruptLogError
 from duron._ref import ref_of
 from duron._runtime.api_context import WorkflowContextImpl
@@ -30,7 +31,7 @@ from duron._runtime.channels import OwnedChannelState, OwnedSignalState
 from duron._runtime.claims import acquire_claim
 from duron._runtime.context import Context
 from duron._runtime.effects import ExecutionSession
-from duron._runtime.history import InitParams, outcome_state, read_header, read_outcome
+from duron._runtime.history import InitParams, read_header, read_outcome
 from duron._runtime.loop import EventLoop, create_loop
 from duron._runtime.ops import (
     Barrier,
@@ -46,7 +47,7 @@ from duron._runtime.ops import (
     WaitPending,
 )
 from duron._runtime.replay import ReplayState
-from duron._runtime.state import MachineState, Operation, Phase
+from duron._runtime.state import MachineState, Operation, Phase, WaitCondition
 from duron._runtime.task_manager import TaskManager
 from duron._tasks import finish_task
 from duron.codec import DefaultCodec
@@ -57,10 +58,11 @@ from duron.errors import (
     InvalidHandleError,
     PortClosedError,
     PostConflictError,
+    RunNotFoundError,
     RunUnavailableError,
     StorageError,
 )
-from duron.storage._protocol import ClaimToken, validate_id
+from duron.log import ClaimToken, validate_id
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Coroutine, Iterable
@@ -70,15 +72,16 @@ if TYPE_CHECKING:
     from duron._hints import JSONValue, TypeHint
     from duron._history.entries import (
         BarrierEntry,
-        Entry,
         InputAcceptedEntry,
+        LogEntry,
         PromiseCompleteEntry,
         PromiseCreateEntry,
         StreamCreateEntry,
         StreamEmitEntry,
     )
     from duron._runtime.loop import OpFuture, WaitSet
-    from duron.storage import EventStore
+    from duron.execution import Executor
+    from duron.log import LogStore
 
 _T = TypeVar("_T")
 _R = TypeVar("_R")
@@ -100,6 +103,7 @@ class RunMachine(Generic[_T]):
         "_execution_error",
         "_executor",
         "_ingress_gate",
+        "_live",
         "_loop",
         "_main",
         "_now_us",
@@ -123,19 +127,20 @@ class RunMachine(Generic[_T]):
     def __init__(
         self,
         loop: EventLoop,
-        backend: EventStore,
+        backend: LogStore,
         run_id: str,
         token: ClaimToken,
-        init: Callable[[], InitParams],
+        init: InitParams,
         fn: Workflow[..., _T],
         batch_limits: BatchLimits,
         executor: EffectRegistry,
+        report_slots: asyncio.Semaphore,
     ) -> None:
         self.workflow = fn
         self.ingress = asyncio.Lock()
         self._loop = loop
         self._backend = backend
-        self._state = MachineState(run_id, init()["id"])
+        self._state = MachineState(run_id, init["id"])
         self._claim_token: ClaimToken | None = token
         self._batch_limits = batch_limits
         self._ingress_gate = asyncio.Lock()
@@ -151,6 +156,7 @@ class RunMachine(Generic[_T]):
         self._append_waiters: set[asyncio.Future[None]] = set()
 
         self._ready = asyncio.Event()
+        self._live = asyncio.Event()
         main = self._loop.schedule_task(
             _prelude_fn(
                 init,
@@ -198,6 +204,7 @@ class RunMachine(Generic[_T]):
             self._writer,
             self.check_ingress,
             self.wait_for_append,
+            report_slots,
         )
         # Wake host readers when the run reaches a terminal state even if no
         # further entry is appended.
@@ -210,12 +217,14 @@ class RunMachine(Generic[_T]):
 
     @staticmethod
     async def load(
-        store: EventStore,
+        store: LogStore,
         workflow: Workflow[..., _R],
         run_id: str,
-        inputs: bytes,
+        inputs: bytes | None,
         *,
         run_seed: str | None = None,
+        report_slots: asyncio.Semaphore | None = None,
+        executor: Executor | None = None,
     ) -> RunMachine[_R]:
         validate_id(run_id, "run_id")
         loop = await create_loop()
@@ -224,13 +233,19 @@ class RunMachine(Generic[_T]):
             token = await acquire_claim(store, run_id)
             ref = workflow.ref
             header = await read_header(store, run_id=run_id)
-            args, kwargs = ref._invocation(inputs)
+            expected = ref._identity
+            contract: dict[str, JSONValue] = json.loads(expected)
             if header is None:
+                if inputs is None:
+                    msg = f"run {run_id!r} has no log to resume"
+                    raise RunNotFoundError(msg)  # ruff: ignore[raise-within-try]
+                args, kwargs = ref._invocation(inputs)
                 initial: InitParams = {
                     "id": run_seed or random_id(),
                     "args": args,
                     "kwargs": kwargs,
                     "ref": ref_of(ref),
+                    "contract": contract,
                 }
                 entry: PromiseCreateEntry = {
                     "type": "promise.create",
@@ -238,13 +253,22 @@ class RunMachine(Generic[_T]):
                     "ts": time.time_ns() // 1000,
                     **initial,
                 }
-                created = await store.create(run_id, encode_entry(entry))
+                created = await store.create(run_id, entry)
                 header = initial if created else await read_header(store, run_id=run_id)
                 assert header is not None
             if (
-                (run_seed is not None and header["id"] != run_seed)
-                or header.get("ref") != {"name": ref.name}
-                or canonical_json(header["args"]) != canonical_json(args)
+                header["ref"] != {"name": ref.name}
+                or canonical_json(header["contract"]) != expected
+            ):
+                msg = "persisted history does not match the workflow contract"
+                raise HistoryMismatchError(msg)  # ruff: ignore[raise-within-try]
+            args, kwargs = (
+                ref._invocation(inputs)
+                if inputs is not None
+                else (header["args"], header["kwargs"])
+            )
+            if (run_seed is not None and header["id"] != run_seed) or (
+                canonical_json(header["args"]) != canonical_json(args)
                 or canonical_json(header["kwargs"]) != canonical_json(kwargs)
             ):
                 msg = "persisted history does not match the submitted invocation"
@@ -254,10 +278,11 @@ class RunMachine(Generic[_T]):
                 store,
                 run_id,
                 token,
-                lambda: header,
+                header,
                 workflow,
                 BatchLimits(),
-                EffectRegistry(),
+                EffectRegistry(executor),
+                report_slots if report_slots is not None else asyncio.Semaphore(256),
             )
         except BaseException:
             loop.close()
@@ -291,19 +316,28 @@ class RunMachine(Generic[_T]):
     def run_id(self) -> str:
         return self._state.run_id
 
+    @property
+    def run_seed(self) -> str:
+        return self._state.seed
+
+    @property
+    def accepting_input(self) -> bool:
+        return self._state.phase is Phase.LIVE and not self._parking
+
     async def run(
         self,
         cancelled: asyncio.Event,
-        serve: Callable[[RunMachine[_T]], Awaitable[None]],
-        suspend: Callable[[float | None], Awaitable[bool]] | None = None,
+        serve: Callable[[RunMachine[_T]], Awaitable[None]] | None = None,
+        suspend: Callable[[WaitCondition], Awaitable[bool]] | None = None,
         *,
-        idle_timeout: float = 60.0,
+        idle_timeout: float | None = None,
         draining: asyncio.Event | None = None,
-    ) -> bool:
+        deliver: Callable[[], Awaitable[None]] | None = None,
+    ) -> PromiseCompleteEntry | WaitCondition | None:
         """Run to completion or durable suspension.
 
         Returns:
-            True on completion, false on suspension.
+            The committed outcome, a durable wait, or None when draining.
 
         Raises:
             RuntimeError: If the delivery service stops unexpectedly.
@@ -313,14 +347,12 @@ class RunMachine(Generic[_T]):
         """
         if draining is not None:
             self._draining = draining
-        if (
-            await read_outcome(
-                self._backend, self._state.run_id, promise_id=self._state.seed
-            )
-            is not None
-        ):
+        committed = await read_outcome(
+            self._backend, self._state.run_id, promise_id=self._state.seed
+        )
+        if committed is not None:
             self._state.phase = Phase.FINISHED
-            return True
+            return committed
         ref = self.workflow.ref
         outcome: PromiseCompleteEntry = {
             "type": "promise.complete",
@@ -333,13 +365,13 @@ class RunMachine(Generic[_T]):
         if cancelled.is_set():
             _ = self._main.cancel()
             await self.finish(outcome)
-            return True
+            return outcome
         try:
             await self.replay()
         except asyncio.CancelledError:
             self._workflow_cancelled()
             await self.finish(outcome)
-            return True
+            return outcome
         except (HistoryMismatchError, CorruptLogError):
             # Replay failures describe the persisted history or its contract;
             # committing them as run outcomes would make recovery impossible.
@@ -355,8 +387,10 @@ class RunMachine(Generic[_T]):
                 raise
             self._application_failure(outcome, error)
             await self.finish(outcome)
-            return True
-        service = asyncio.ensure_future(serve(self))
+            return outcome
+        if deliver is not None and self.accepting_input and not cancelled.is_set():
+            await deliver()
+        service = asyncio.ensure_future(serve(self)) if serve is not None else None
         completion = asyncio.create_task(self.result())
         cancellation = asyncio.create_task(cancelled.wait())
         drain_requested = asyncio.create_task(self._draining.wait())
@@ -379,16 +413,26 @@ class RunMachine(Generic[_T]):
                             )
                         ):
                             self._parking = True
-                            return False
+                            return None
                 timeout = None
-                if suspend is not None and not is_draining:
+                if (
+                    idle_timeout is not None
+                    and not is_draining
+                    and not cancelled.is_set()
+                ):
                     idle_since, ready = self._idle_state(idle_since, idle_timeout)
-                    if ready and await self._suspend(suspend):
-                        return False
+                    if ready and (waiting := await self._suspend(suspend)) is not None:
+                        return waiting
                     if idle_since is not None:
                         timeout = max(0, idle_timeout - (time.monotonic() - idle_since))
                 activity = asyncio.create_task(self._activity.wait())
-                waiters = [completion, service, cancellation, activity]
+                waiters: list[asyncio.Future[Any]] = [
+                    completion,
+                    cancellation,
+                    activity,
+                ]
+                if service is not None:
+                    waiters.append(service)
                 if not is_draining:
                     waiters.append(drain_requested)
                 done, _pending = await asyncio.wait(
@@ -396,7 +440,7 @@ class RunMachine(Generic[_T]):
                 )
                 activity.cancel()
                 await asyncio.gather(activity, return_exceptions=True)
-                if service in done:
+                if service is not None and service in done:
                     service.result()
                     msg = "execution delivery service stopped unexpectedly"
                     raise RuntimeError(msg)
@@ -425,22 +469,20 @@ class RunMachine(Generic[_T]):
             async with self.ingress:
                 outcome["ts"] = time.time_ns() // 1000
                 await self.finish(outcome)
-            return True
+            return outcome
         finally:
-            service.cancel()
-            completion.cancel()
-            cancellation.cancel()
-            drain_requested.cancel()
-            if activity is not None:
-                activity.cancel()
-                await asyncio.gather(activity, return_exceptions=True)
-            await asyncio.gather(
-                service,
+            cleanup: list[asyncio.Future[Any]] = [
                 completion,
                 cancellation,
                 drain_requested,
-                return_exceptions=True,
-            )
+            ]
+            if activity is not None:
+                cleanup.append(activity)
+            if service is not None:
+                cleanup.append(service)
+            for task in cleanup:
+                task.cancel()
+            await asyncio.gather(*cleanup, return_exceptions=True)
 
     def _idle_state(
         self, idle_since: float | None, idle_timeout: float
@@ -453,24 +495,30 @@ class RunMachine(Generic[_T]):
         return idle_since, now - idle_since >= idle_timeout
 
     async def _suspend(
-        self, suspend: Callable[[float | None], Awaitable[bool]]
-    ) -> bool:
-        # Hold ingress from the final readiness check through the journal commit.
-        # Its transaction rejects pending deliveries and serializes later wakeups.
+        self, suspend: Callable[[WaitCondition], Awaitable[bool]] | None
+    ) -> WaitCondition | None:
+        # Hold ingress from the final readiness check through the host's
+        # suspension callback, which may reject the wait if input is pending.
         async with self.ingress:
             await self._writer.drain()
             if not self._can_suspend():
-                return False
-            deadlines = [
-                op.params.deadline
-                for op in self._loop.pending_ops()
-                if isinstance(op.params, WaitCall) and op.params.deadline is not None
+                return None
+            waits = [
+                future.params
+                for future in self._loop.pending_ops()
+                if isinstance(future.params, WaitCall)
             ]
+            deadline = min(
+                (wait.deadline for wait in waits if wait.deadline is not None),
+                default=None,
+            )
+            ports = tuple(sorted({port for wait in waits for port in wait.input_ports}))
+            waiting = WaitCondition(deadline, ports)
             self._parking = True
             parked = False
             try:
-                parked = await suspend(min(deadlines, default=None))
-                return parked
+                parked = suspend is None or await suspend(waiting)
+                return waiting if parked else None
             finally:
                 self._parking = parked
 
@@ -530,13 +578,14 @@ class RunMachine(Generic[_T]):
             msg = "run machine has already started or closed"
             raise RuntimeError(msg)
         self._started = True
-        if await self._replay.resume(
+        replayed = await self._replay.resume(
             iter_entries(self._backend, self._state.run_id),
             self._advance_replay,
             self.apply_committed,
             self._main,
             self._state.operations,
-        ):
+        )
+        if replayed:
             self._writer.check_open()
             return
         self._writer.check_open()
@@ -549,18 +598,22 @@ class RunMachine(Generic[_T]):
             # with an infrastructure error before the workflow finishes.
             self._notify_append()
             self._ready.set()
+            self._live.set()
 
         self._task.add_done_callback(cb)
         await self._ready.wait()
+        await self._live.wait()
         if self._task.done():
             _ = await self._task
 
     async def _run(self) -> _T:
         if self._main.done():
+            self._live.set()
             return self._main.result()
 
         try:
             self._state.phase = Phase.LIVE
+            self._live.set()
             pending = tuple(self._replay.pending.values())
             for start in range(0, len(pending), self._batch_limits.max_entries):
                 await self._enqueue_ready(
@@ -856,7 +909,7 @@ class RunMachine(Generic[_T]):
             case _:
                 assert_never(op)
 
-    async def _enqueue_log(self, entry: Entry) -> None:
+    async def _enqueue_log(self, entry: LogEntry) -> None:
         if self._append_error is not None:
             raise self._append_error
         if (
@@ -967,13 +1020,13 @@ class RunMachine(Generic[_T]):
             raise RunUnavailableError(msg)
         self._writer.check_open()
 
-    def _apply_live(self, offset: int, entry: Entry) -> None:
+    def _apply_live(self, offset: int, entry: LogEntry) -> None:
         _ = self.apply_committed(offset, entry)
         if not self._loop.is_closed():
             # Preserve the same ordered readiness as replay between batch entries.
             _ = self._loop.advance()
 
-    def apply_committed(self, offset: int, e: Entry) -> bool:
+    def apply_committed(self, offset: int, e: LogEntry) -> bool:
         """Validate and apply one committed event in replay or live execution.
 
         Returns:
@@ -1205,9 +1258,9 @@ class RunMachine(Generic[_T]):
         validate_id(event_id, "event_id")
         payload = canonical_json([port, closed, None if closed else value])
         async with self._ingress_gate:
-            previous = await self._backend.read_event(self._state.run_id, event_id)
+            previous = await self._backend.read_entry(self._state.run_id, event_id)
             if previous is not None and previous[0] <= self._state.frontier:
-                recorded = decode_record(previous[1], previous[0])
+                recorded = previous[1]
                 if (
                     recorded["type"] != "input.accept"
                     or canonical_json([
@@ -1245,7 +1298,7 @@ class RunMachine(Generic[_T]):
             if self._state.phase is Phase.FINISHED:
                 msg = "run already has a terminal outcome"
                 raise ExecutionCompletedError(msg)
-            await self._writer.append([outcome], terminal_state=outcome_state(outcome))
+            await self._writer.append([outcome])
 
     async def stop_work(self) -> None:
         if self._task is not None:
@@ -1258,29 +1311,25 @@ class RunMachine(Generic[_T]):
 
 
 async def _prelude_fn(
-    init: Callable[[], InitParams],
+    init: InitParams,
     fn: Workflow[..., _T],
     executor: EffectRegistry,
-    backend: EventStore,
+    backend: LogStore,
     run_id: str,
     ready: Callable[[], object],
 ) -> _T:
     loop = asyncio.get_running_loop()
     assert isinstance(loop, EventLoop)
 
-    init_params = init()
-
     codec = fn.codec
     signature = fn.ref.signature
-    bound = signature.bind(*init_params["args"], **init_params["kwargs"])
+    bound = signature.bind(*init["args"], **init["kwargs"])
     for name, value in bound.arguments.items():
         bound.arguments[name] = codec.decode_json(
             value, signature.parameters[name].annotation
         )
 
-    ctx = Context(
-        loop, init_params["id"], executor=executor, store=backend, run_id=run_id
-    )
+    ctx = Context(loop, init["id"], executor=executor, store=backend, run_id=run_id)
 
     _ = ready()
     return await fn._fn(

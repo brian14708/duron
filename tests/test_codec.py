@@ -9,6 +9,7 @@ import pytest
 
 import duron
 from duron.codec import DefaultCodec
+from duron.contrib.sqlite import SQLiteScheduler
 from duron.errors import ApplicationError, ContractMismatchError, HistoryMismatchError
 from duron.execution import AsyncExecutor
 from tests.helpers import IntegerCodec, execute
@@ -17,7 +18,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from duron.codec import JSONValue, TypeHint
-    from duron.storage import EventStore
+    from duron.log import LogStore
 
 _T = TypeVar("_T")
 
@@ -60,10 +61,10 @@ async def test_annotated_workflow_arguments_keep_codec_metadata_on_recovery(
         return result
 
     path = tmp_path / "annotated.db"
-    async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+    async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
         run = await scheduler.submit(flow, "annotated", 40)
         assert await anext(run.port(Ports.ready).reader()) == 42
-    async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+    async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
         run = await scheduler.open(flow.ref, "annotated")
         await run.port(Ports.finish).send(True)
         assert await run.result() == 42
@@ -105,10 +106,10 @@ async def test_workflow_can_handle_output_encoding_errors_on_recovery(
         return 2
 
     path = tmp_path / "output-errors.db"
-    async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+    async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
         run = await scheduler.submit(flow, "output-errors")
         assert await anext(run.port(Ports.output).reader()) == 2
-    async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+    async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
         run = await scheduler.open(flow.ref, "output-errors")
         await run.port(Ports.finish).send(True)
         assert await run.result() == 2
@@ -117,7 +118,7 @@ async def test_workflow_can_handle_output_encoding_errors_on_recovery(
 
 
 async def test_workflow_codec_handles_application_values_and_replay(
-    backend: EventStore, tmp_path: Path
+    backend: LogStore, tmp_path: Path
 ) -> None:
     class Ports(duron.PortSet):
         incoming = duron.Input[int]()
@@ -156,15 +157,11 @@ async def test_workflow_codec_handles_application_values_and_replay(
         await ctx.port(Ports.incoming).receive()
         return result
 
-    async with duron.SQLiteScheduler(
-        tmp_path / "codec.db", workflows=[flow]
-    ) as scheduler:
+    async with SQLiteScheduler(tmp_path / "codec.db", workflows=[flow]) as scheduler:
         run = await scheduler.submit(flow.ref, "codec", 1)
         await run.port(Ports.incoming).send(4)
         assert await anext(run.port(Ports.outgoing).reader()) == 13
-    async with duron.SQLiteScheduler(
-        tmp_path / "codec.db", workflows=[flow]
-    ) as scheduler:
+    async with SQLiteScheduler(tmp_path / "codec.db", workflows=[flow]) as scheduler:
         run = await scheduler.open(flow.ref, "codec")
         await run.port(Ports.incoming).send(1)
         assert await run.result() == 13
@@ -178,7 +175,7 @@ async def test_workflow_codec_handles_application_values_and_replay(
     assert await execute(ordinary, backend, "json") == 8
 
 
-async def test_replay_rejects_changed_encoded_arguments(backend: EventStore) -> None:
+async def test_replay_rejects_changed_encoded_arguments(backend: LogStore) -> None:
     async def echo(_ctx: duron.WorkflowContext, value: int) -> int:
         return value
 
@@ -231,10 +228,10 @@ async def test_recreated_custom_defaults_reopen_runs(tmp_path: Path) -> None:
     original, recreated = define(7), define(7)
     changed_default = define(8)
     path = tmp_path / "defaults.db"
-    async with duron.SQLiteScheduler(path, workflows=[original]) as scheduler:
+    async with SQLiteScheduler(path, workflows=[original]) as scheduler:
         run = await scheduler.submit(original, "default")
         assert await run.result() == 7
-    async with duron.SQLiteScheduler(path, workflows=[recreated]) as scheduler:
+    async with SQLiteScheduler(path, workflows=[recreated]) as scheduler:
         run = await scheduler.open(recreated, "default")
         assert await run.result() == 7
         with pytest.raises(ContractMismatchError):
@@ -269,10 +266,10 @@ async def test_application_error_details_survive_replay(tmp_path: Path) -> None:
         raise caught.value
 
     path = tmp_path / "error-details.db"
-    async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+    async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
         run = await scheduler.submit(flow, "details")
         assert await anext(run.port(Ports.ready).reader()) is True
-    async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+    async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
         run = await scheduler.open(flow, "details")
         await run.port(Ports.finish).send(True)
         with pytest.raises(ApplicationError) as caught:

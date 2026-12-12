@@ -12,33 +12,31 @@ import logging
 import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Self, cast
-from typing_extensions import ParamSpec, TypeVar, override
+from typing_extensions import ParamSpec, TypeVar
 
 from duron._api.ports import Input
-from duron._api.run import Run, RunState
-from duron._api.scheduler import Scheduler
 from duron._api.workflow import Workflow
 from duron._execution.errors import encode_error
 from duron._execution.posting import event_id
-from duron._history.encoding import decode_record, encode_entry, random_id
+from duron._history.encoding import random_id
 from duron._runtime.claims import acquire_claim
 from duron._runtime.history import (
     decode_header,
-    entries,
     first_outcome,
-    outcome_state,
     read_header,
     read_outcome,
 )
 from duron._runtime.machine import RunMachine
-from duron._runtime.run import OutputReader as _OutputReader
-from duron._runtime.run import RunHandle as _Run
-from duron._runtime.run import scheduling_error
+from duron._runtime.state import WaitCondition
 from duron._tasks import finish_task
+from duron.contrib.sqlite._run import OutputReader as _OutputReader
+from duron.contrib.sqlite._run import Run, RunState, scheduling_error
+from duron.contrib.sqlite._run import RunHandle as _Run
+from duron.contrib.sqlite._store import SQLiteStore
+from duron.contrib.sqlite.errors import FailureKind
 from duron.errors import (
     ContractMismatchError,
     CorruptLogError,
-    FailureKind,
     HistoryMismatchError,
     InterruptedEffectError,
     PortClosedError,
@@ -46,26 +44,32 @@ from duron.errors import (
     StorageError,
     WorkflowDefinitionError,
 )
-from duron.storage._protocol import validate_id
-from duron.storage._sqlite import SQLiteStore
+from duron.log import validate_id
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Sequence
     from pathlib import Path
     from types import TracebackType
 
-    from duron._api.ports import Output
+    from duron._api.ports import Output, OutputCursor
     from duron._api.reference import WorkflowRef
-    from duron._api.run import OutputCursor
     from duron._hints import JSONValue
     from duron._history.entries import PromiseCompleteEntry
     from duron._ref import Ref
-    from duron.storage._protocol import ScheduledRun
+    from duron.contrib.sqlite._protocol import ScheduledRun
 
 _MAX_ATTEMPTS = 3
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
 _V = TypeVar("_V")
+
+
+def outcome_state(outcome: PromiseCompleteEntry) -> RunState:
+    if "error" in outcome:
+        return (
+            RunState.CANCELLED if outcome["error"].get("cancelled") else RunState.FAILED
+        )
+    return RunState.SUCCEEDED
 
 
 @dataclass(slots=True)
@@ -75,7 +79,7 @@ class _ActiveRun:
     cancelled: asyncio.Event
 
 
-class SQLiteScheduler(Scheduler):
+class SQLiteScheduler:
     """A single-process scheduler with exclusive ownership of its SQLite file.
 
     Context exit drains active effects for up to 30 seconds, then stops remaining
@@ -111,6 +115,7 @@ class SQLiteScheduler(Scheduler):
         self._shutdown_task: asyncio.Task[tuple[str, ...]] | None = None
         self._draining = asyncio.Event()
         self._submission_lock = asyncio.Lock()
+        self._report_slots = asyncio.Semaphore(256)
         self._dispatcher: asyncio.Task[None] | None = None
         self._active: dict[str, _ActiveRun] = {}
         self._work_changed = asyncio.Event()
@@ -124,7 +129,6 @@ class SQLiteScheduler(Scheduler):
             raise RuntimeError(msg)
         return self._storage
 
-    @override
     async def __aenter__(self) -> Self:
         if self._storage is not None:
             msg = "scheduler context is already active"
@@ -171,7 +175,6 @@ class SQLiteScheduler(Scheduler):
                 exc_info=error,
             )
 
-    @override
     async def __aexit__(
         self,
         _type: type[BaseException] | None,
@@ -180,8 +183,11 @@ class SQLiteScheduler(Scheduler):
     ) -> None:
         await self.shutdown()
 
-    @override
-    async def shutdown(self, *, timeout: float = 30.0) -> tuple[str, ...]:
+    async def shutdown(
+        self,
+        *,
+        timeout: float = 30.0,  # ruff: ignore[async-function-with-timeout]  # Bounds draining.
+    ) -> tuple[str, ...]:
         """Drain active effects and close, returning run IDs forced to stop.
 
         ``timeout`` bounds the grace period; cleanup is always awaited afterward.
@@ -248,7 +254,6 @@ class SQLiteScheduler(Scheduler):
             msg = "scheduler context is not active"
             raise RuntimeError(msg)
 
-    @override
     async def submit(
         self,
         workflow: Workflow[_P, _T] | WorkflowRef[_P, _T],
@@ -276,7 +281,6 @@ class SQLiteScheduler(Scheduler):
             )
             return _Run(self, ref, run_id, seed)
 
-    @override
     async def open(
         self, workflow: Workflow[_P, _T] | WorkflowRef[_P, _T], run_id: str, /
     ) -> Run[_T]:
@@ -304,16 +308,18 @@ class SQLiteScheduler(Scheduler):
     ) -> tuple[RunState, PromiseCompleteEntry | None, str | None, FailureKind | None]:
         job, record, outcomes = await store._read_observation(run_id)
         if record is not None:
-            header = decode_header(*record)
+            header = decode_header(record[1])
             definition = cast("dict[str, JSONValue]", json.loads(job.contract))
-            if header["ref"] != {"name": definition["name"]}:
+            if (
+                header["id"] != job.seed
+                or header["ref"] != {"name": definition["name"]}
+                or header["contract"] != definition
+            ):
                 msg = "history contract does not match scheduling envelope"
                 raise ContractMismatchError(msg)
-        outcome = first_outcome([
-            (offset, decode_record(event, offset)) for offset, event in outcomes
-        ])
+        outcome = first_outcome(outcomes)
         if outcome is not None:
-            return RunState(outcome_state(outcome)), outcome, None, None
+            return outcome_state(outcome), outcome, None, None
         if job.state in {"succeeded", "failed", "cancelled"} and job.error_kind is None:
             return (
                 RunState.BLOCKED,
@@ -389,7 +395,9 @@ class SQLiteScheduler(Scheduler):
         self, store: SQLiteStore, run_id: str, port: str
     ) -> tuple[str | None, bool, Exception | None]:
         state, outcome, error, kind = await self._observe(store, run_id)
-        streams = await entries(store, run_id, "stream.create", f"__output__:{port}")
+        streams = await store.read_by_type(
+            run_id, "stream.create", f"__output__:{port}"
+        )
         return (
             streams[0][1]["id"] if streams else None,
             outcome is not None,
@@ -422,35 +430,39 @@ class SQLiteScheduler(Scheduler):
                 ref: Ref = {"name": cast("str", definition["name"])}
                 await self._store.create(
                     job.id,
-                    encode_entry({
+                    {
                         "type": "promise.create",
                         "source": "effect",
                         "id": job.seed,
                         "ts": 0,
                         "ref": ref,
+                        "contract": definition,
                         "args": args,
                         "kwargs": kwargs,
-                    }),
+                    },
                 )
                 header = await read_header(self._store, run_id=job.id)
                 assert header is not None
-            if header.get("ref") != {"name": definition["name"]}:
+            if (
+                header["id"] != job.seed
+                or header["ref"] != {"name": definition["name"]}
+                or header["contract"] != definition
+            ):
                 msg = "cancellation history contract does not match submission"
                 raise HistoryMismatchError(msg)
-            await self._store.finish(
+            await self._store.append(
                 job.id,
                 token,
                 [
-                    encode_entry({
+                    {
                         "type": "promise.complete",
                         "promise_id": header["id"],
                         "id": random_id(),
                         "source": "effect",
                         "ts": 0,
                         "error": encode_error(asyncio.CancelledError()),
-                    })
+                    }
                 ],
-                "cancelled",
             )
         finally:
             await self._store.release(job.id, token)
@@ -561,29 +573,35 @@ class SQLiteScheduler(Scheduler):
                 return
             assert workflow is not None
 
-            async def suspend(deadline: float | None) -> bool:
-                return await self._job_suspend(job.id, deadline)
+            async def suspend(waiting: WaitCondition) -> bool:
+                return await self._job_suspend(job.id, waiting.deadline)
 
             async with await RunMachine.load(
-                self._store, workflow, job.id, job.inputs, run_seed=job.seed
+                self._store,
+                workflow,
+                job.id,
+                job.inputs,
+                run_seed=job.seed,
+                report_slots=self._report_slots,
             ) as machine:
                 # Cancellation may have committed after the candidate snapshot,
                 # before this run had a local cancellation event.
                 if (await self._store.job_get(self._namespace, job.id)).cancelled:
                     cancelled.set()
                 await self._store.job_state(self._namespace, job.id, RunState.RUNNING)
-                if not await machine.run(
+                outcome = await machine.run(
                     cancelled,
                     self._serve,
                     suspend,
                     idle_timeout=self._idle_timeout,
                     draining=self._draining,
+                )
+                if self._draining.is_set() and (
+                    outcome is None or isinstance(outcome, WaitCondition)
                 ):
-                    if self._draining.is_set():
-                        await self._store.job_state(
-                            self._namespace, job.id, RunState.QUEUED
-                        )
-                    return
+                    await self._store.job_state(
+                        self._namespace, job.id, RunState.QUEUED
+                    )
         except InterruptedEffectError as error:
             await self._block_job(job, error, FailureKind.INTERRUPTED_EFFECT)
         except HistoryMismatchError as error:

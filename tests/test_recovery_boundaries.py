@@ -7,7 +7,8 @@ import pytest
 
 import duron
 from duron.codec import JSONValue
-from duron.errors import FailureKind, HistoryMismatchError, RunFailedError
+from duron.contrib.sqlite import FailureKind, RunFailedError, SQLiteScheduler
+from duron.errors import HistoryMismatchError
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -40,11 +41,11 @@ async def test_replay_rejects_changed_output_before_continuing(
         await ctx.call(work)
 
     path = tmp_path / "replay.db"
-    async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+    async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
         run = await scheduler.submit(flow, "run")
         assert await anext(run.port(Ports.outgoing).reader()) == before
     value, move = after, move_port
-    async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+    async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
         run = await scheduler.open(flow, "run")
         await run.port(Ports.incoming).send(True)
         with pytest.raises(HistoryMismatchError, match="content mismatch"):
@@ -69,11 +70,11 @@ async def test_replay_accepts_reordered_json_object_keys(tmp_path: Path) -> None
         return value
 
     path = tmp_path / "reordered.db"
-    async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+    async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
         run = await scheduler.submit(flow, "run")
         assert await anext(run.port(Ports.outgoing).reader()) == value
     value = {"b": 2, "a": 1}
-    async with duron.SQLiteScheduler(path, workflows=[flow]) as scheduler:
+    async with SQLiteScheduler(path, workflows=[flow]) as scheduler:
         run = await scheduler.open(flow, "run")
         await run.port(Ports.incoming).send(True)
         assert await run.result() == value
@@ -86,7 +87,7 @@ async def test_blocked_reader_fails_and_new_reader_resumes_after_registration(
     async def flow(ctx: duron.WorkflowContext) -> None:
         await ctx.port(Ports.outgoing).emit(42)
 
-    async with duron.SQLiteScheduler(tmp_path / "unavailable.db") as scheduler:
+    async with SQLiteScheduler(tmp_path / "unavailable.db") as scheduler:
         run = await scheduler.submit(flow.ref, "run")
         with pytest.raises(RunFailedError) as unavailable:
             await asyncio.wait_for(run.result(), 3)

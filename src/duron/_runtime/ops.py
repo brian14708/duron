@@ -44,6 +44,7 @@ class WaitCall(Generic[_T_co]):
     context: Context
     deadline: float | None = None
     suspendable: bool = True
+    input_ports: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

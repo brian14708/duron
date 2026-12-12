@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, assert_type
 import pytest
 
 import duron
-from duron._history.encoding import decode_record
+from duron.contrib.sqlite import SQLiteScheduler
 from duron.errors import (
     ApplicationError,
     ChannelClosedError,
@@ -21,7 +21,7 @@ from tests.helpers import IntegerCodec, execute
 
 if TYPE_CHECKING:
     from duron.execution import ExecutionMetadata, Executor, Invocation
-    from duron.storage import EventStore
+    from duron.log import LogStore
 
 
 class Ports(duron.PortSet):
@@ -29,7 +29,7 @@ class Ports(duron.PortSet):
     events = duron.Output[int]()
 
 
-async def test_output_keys_are_scoped_to_stream(backend: EventStore) -> None:
+async def test_output_keys_are_scoped_to_stream(backend: LogStore) -> None:
     class Outputs(duron.PortSet):
         first = duron.Output[int]()
         second = duron.Output[int]()
@@ -51,7 +51,7 @@ async def test_output_keys_are_scoped_to_stream(backend: EventStore) -> None:
 
 
 async def test_effect_ports_deliver_inputs_and_deduplicate_output(
-    backend: EventStore,
+    backend: LogStore,
 ) -> None:
     calls: list[list[int]] = []
 
@@ -86,7 +86,7 @@ async def test_effect_ports_deliver_inputs_and_deduplicate_output(
     assert calls == [[7, 8]]
 
 
-async def test_custom_executor_ports_use_application_codec(backend: EventStore) -> None:
+async def test_custom_executor_ports_use_application_codec(backend: LogStore) -> None:
     class WorkerPorts(duron.PortSet):
         commands = duron.Input[int]()
         events = duron.Output[int]()
@@ -136,7 +136,7 @@ async def test_custom_executor_ports_use_application_codec(backend: EventStore) 
 
 
 async def test_transport_failure_blocks_reopen_without_redispatch(
-    backend: EventStore,
+    backend: LogStore,
 ) -> None:
     invocations: list[ExecutionMetadata] = []
 
@@ -164,7 +164,7 @@ async def test_transport_failure_blocks_reopen_without_redispatch(
 
 
 async def test_effect_run_scope_owns_failures_and_rejects_escaped_endpoints(
-    backend: EventStore,
+    backend: LogStore,
 ) -> None:
     calls: list[bool] = []
 
@@ -191,7 +191,7 @@ async def test_effect_run_scope_owns_failures_and_rejects_escaped_endpoints(
 
 
 async def test_scope_exit_records_one_eof_for_open_and_closed_streams(
-    backend: EventStore,
+    backend: LogStore,
 ) -> None:
     @duron.effect(ports=Ports)
     async def closed(ctx: duron.EffectContext) -> int:
@@ -212,10 +212,7 @@ async def test_scope_exit_records_one_eof_for_open_and_closed_streams(
             assert await anext(job.port(Ports.events).reader()) == 2
 
     await execute(flow, backend, "scope-eof")
-    history = [
-        decode_record(record, offset)
-        for offset, record in await backend.read("scope-eof")
-    ]
+    history = [entry for _, entry in await backend.read("scope-eof")]
     streams = [
         entry["id"]
         for entry in history
@@ -253,7 +250,7 @@ async def test_completed_effect_deduplicates_late_output_from_history() -> None:
         await ctx.port(Ports.events).emit(value)
         return await ctx.port(Ports.commands).receive()
 
-    async with asyncio.timeout(3), duron.SQLiteScheduler(":memory:") as scheduler:
+    async with asyncio.timeout(3), SQLiteScheduler(":memory:") as scheduler:
         run = await scheduler.submit(flow, "late-output")
         assert await anext(run.port(Ports.events).reader()) == 7
         emitter = invocations[0].port(Ports.events)

@@ -8,6 +8,7 @@ then interact with them through the scoped `EffectRun`:
 import asyncio
 
 import duron
+from duron.contrib.sqlite import SQLiteScheduler
 
 
 class Ports(duron.PortSet):
@@ -32,7 +33,7 @@ async def flow(ctx: duron.WorkflowContext) -> int:
 
 
 async def main() -> None:
-    async with duron.SQLiteScheduler(":memory:", workflows=[flow]) as scheduler:
+    async with SQLiteScheduler(":memory:", workflows=[flow]) as scheduler:
         run = await scheduler.submit(flow, "work")
         assert await run.result() == 42
 

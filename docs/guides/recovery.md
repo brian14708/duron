@@ -76,7 +76,8 @@ The application that constructs the effect also manages the client's lifetime.
 Omit `executor` to run the effect locally. Pass a custom executor to
 `make_fetch(client, executor)` to choose a different execution adapter for this
 effect. Each effect definition selects its own executor. Register the workflow
-that calls it with `SQLiteScheduler(path, workflows=[...])`.
+that calls it with `SQLiteScheduler` from `duron.contrib.sqlite` when using the
+built-in SQLite host.
 
 `AsyncExecutor` runs the registered Python function by default.
 A remote executor uses `invocation.arguments`, `metadata`, and `port(...)`, then

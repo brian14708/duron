@@ -9,10 +9,10 @@ from typing import TYPE_CHECKING
 from duron._tasks import finish_task
 
 if TYPE_CHECKING:
-    from duron.storage import ClaimToken, EventStore
+    from duron.log import ClaimToken, LogStore
 
 
-async def acquire_claim(store: EventStore, run_id: str) -> ClaimToken:
+async def acquire_claim(store: LogStore, run_id: str) -> ClaimToken:
     claim = asyncio.create_task(store.claim(run_id))
     try:
         return await asyncio.shield(claim)

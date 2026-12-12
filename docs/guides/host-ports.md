@@ -9,6 +9,7 @@ inputs and read outputs.
 import asyncio
 
 import duron
+from duron.contrib.sqlite import SQLiteScheduler
 
 
 class Ports(duron.PortSet):
@@ -25,7 +26,7 @@ async def greet(ctx: duron.WorkflowContext) -> str:
 
 
 async def main() -> None:
-    async with duron.SQLiteScheduler(":memory:", workflows=[greet]) as scheduler:
+    async with SQLiteScheduler(":memory:", workflows=[greet]) as scheduler:
         run = await scheduler.submit(greet, "greeting")
         await run.port(Ports.names).send("Alice", idempotency_key="name")
         await run.port(Ports.names).close()

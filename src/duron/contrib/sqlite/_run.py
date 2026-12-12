@@ -6,22 +6,18 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from enum import StrEnum
 from typing import TYPE_CHECKING, Generic, overload
 from typing_extensions import Protocol, TypeVar, override
 
-from duron._api.ports import Input, Output, _check_port
-from duron._api.run import OutputCursor, RunState, RunStatus
+from duron._api.ports import Input, Output, OutputCursor, _check_port
 from duron._execution.errors import decode_error
 from duron._execution.models import canonical_json, digest
 from duron._history.encoding import iter_entries
-from duron.errors import (
-    ContractMismatchError,
-    FailureKind,
-    HistoryMismatchError,
-    RunCancelledError,
-    RunFailedError,
-)
-from duron.storage._protocol import validate_id
+from duron.contrib.sqlite.errors import FailureKind, RunFailedError
+from duron.errors import ContractMismatchError, HistoryMismatchError, RunCancelledError
+from duron.log import validate_id
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -30,10 +26,40 @@ if TYPE_CHECKING:
     from duron._api.reference import WorkflowRef
     from duron._history.entries import PromiseCompleteEntry
     from duron.codec import Codec
-    from duron.storage._protocol import EventReader
+    from duron.log import LogReader
 
 _T = TypeVar("_T")
+_T_co = TypeVar("_T_co", covariant=True)
 _V = TypeVar("_V")
+
+
+class RunState(StrEnum):
+    QUEUED = "queued"
+    RUNNING = "running"
+    SUSPENDED = "suspended"
+    BLOCKED = "blocked"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+@dataclass(frozen=True, slots=True)
+class RunStatus:
+    state: RunState
+    detail: str | None = None
+
+
+class Run(Protocol[_T_co]):
+    @property
+    def id(self) -> str: ...
+    async def status(self) -> RunStatus: ...
+    async def result(self) -> _T_co: ...
+    async def cancel(self) -> None: ...
+
+    @overload
+    def port(self, declaration: Input[_V], /) -> Sender[_V]: ...
+    @overload
+    def port(self, declaration: Output[_V], /) -> Reader[_V]: ...
 
 
 def scheduling_error(
@@ -168,7 +194,7 @@ class _Output(Generic[_T, _V]):
 class OutputReader(AsyncIterator[_T]):
     def __init__(
         self,
-        backend: EventReader,
+        backend: LogReader,
         codec: Codec,
         port: Output[_T],
         *,
